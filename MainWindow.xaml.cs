@@ -29,9 +29,15 @@ public partial class MainWindow : Window
     private int _currentImageIndex;
     private int _currentImageCountShown = 1; // 图片模式当前同屏显示的张数（1 或 2）
 
-    // 漫画模式下的图片源数据列表（绑到 ItemsControl）。
+    // 漫画模式：全量轻量页面元数据 + 前缀和坐标 + 仅实例化当前虚拟窗口的 ObservableCollection。
+    private readonly List<ComicPageInfo> _comicPages = [];
+    private double[] _comicPageTops = [];
     private readonly ObservableCollection<ComicImageItem> _comicItems = [];
-    private bool _heightsComputed;
+    private int _comicWindowStart;
+    private int _comicWindowEnd = -1;
+    private double _comicCurrentDisplayWidth;
+    private const double DefaultEstimatedAspectRatio = 1.4;
+    private bool _isAdjustingComicScroll;
     private int _lastComicDisplayedIndex = -1;
     private double _dpiScaleX = 1.0;
 
@@ -55,7 +61,6 @@ public partial class MainWindow : Window
 
     private const double ScrollFriction = 0.90;
     private const double MaxScrollVelocity = 120000;
-    private double _lastStableMax = -1;
 
     // 侧栏目录：异步加载防竞态。
     private string? _selectedPath;
@@ -161,6 +166,9 @@ public partial class MainWindow : Window
         _autoScrolling = false;
         UpdateRenderingSubscription();
 
+        foreach (var item in _comicItems)
+            item.CancelPendingLoad();
+
         _loadCts.Cancel();
         _loadCts.Dispose();
         _widthDecodeCts.Cancel();
@@ -237,7 +245,7 @@ public partial class MainWindow : Window
 
     private void ScheduleLayoutRescale()
     {
-        if (_config.Mode == ViewMode.Comic && _comicItems.Count > 0)
+        if (_config.Mode == ViewMode.Comic && _comicPages.Count > 0)
         {
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, (Action)ResizeComicDisplay);
         }
@@ -261,7 +269,7 @@ public partial class MainWindow : Window
             ApplyImageFitAndTransform();
             return;
         }
-        if (_config.Mode != ViewMode.Comic || _comicItems.Count == 0)
+        if (_config.Mode != ViewMode.Comic || _comicPages.Count == 0)
             return;
 
         if (_resizeTimer == null)
@@ -276,7 +284,7 @@ public partial class MainWindow : Window
     private void ResizeTimer_Tick(object? sender, EventArgs e)
     {
         _resizeTimer?.Stop();
-        if (_config.Mode == ViewMode.Comic && _comicItems.Count > 0)
+        if (_config.Mode == ViewMode.Comic && _comicPages.Count > 0)
             ResizeComicDisplay();
     }
 
@@ -520,7 +528,7 @@ public partial class MainWindow : Window
 
         if (toMode == ViewMode.Comic)
         {
-            if (_comicItems.Count != _imageFiles.Count)
+            if (_comicPages.Count != _imageFiles.Count)
                 await LoadComicModeAsync(currentIndex, _loadCts.Token);
             else
                 ScrollComicToIndex(currentIndex);
@@ -600,14 +608,18 @@ public partial class MainWindow : Window
         }
 
         ComicScroll.ScrollChanged -= ComicScroll_OnScrollChanged;
-        ComicScroll.ScrollToVerticalOffset(0);
+        _isAdjustingComicScroll = true;
+        try
+        {
+            ComicScroll.ScrollToVerticalOffset(0);
+        }
+        finally
+        {
+            _isAdjustingComicScroll = false;
+        }
 
-        _comicItems.Clear();
-        _heightsComputed = false;
-        _lastComicDisplayedIndex = -1;
+        ClearComicState();
         _currentImageIndex = startIndex;
-        _lastStableMax = -1;
-        _lastReleaseOffset = double.NaN;
         _lastScrollCheckOffset = double.NaN;
         TitleFileName.Text = "";
         TopPageIndicator.Text = "";
@@ -615,7 +627,7 @@ public partial class MainWindow : Window
         if (updateSidebar)
         {
             _sidebarFolder = folder;
-            await BuildSidebarFolderListAsync();
+            _ = BuildSidebarFolderListAsync();
         }
 
         if (ct.IsCancellationRequested) return;
@@ -637,90 +649,249 @@ public partial class MainWindow : Window
         }
     }
 
+    private void ClearComicState()
+    {
+        foreach (var item in _comicItems)
+            ReleaseComicItem(item);
+        _comicItems.Clear();
+        _comicPages.Clear();
+        _comicPageTops = [];
+        _comicWindowStart = 0;
+        _comicWindowEnd = -1;
+        _comicCurrentDisplayWidth = 0;
+        _lastComicDisplayedIndex = -1;
+        ComicTopSpacer.Height = 0;
+        ComicBottomSpacer.Height = 0;
+    }
+
+    private static void ReleaseComicItem(ComicImageItem item)
+    {
+        item.CancelPendingLoad();
+        item.IsActive = false;
+        item.Source = null;
+        if (item.State != ComicLoadState.Gif)
+            item.State = ComicLoadState.Idle;
+    }
+
+    private ComicImageItem CreateComicImageItem(int pageIndex, double displayWidth, Thickness itemMargin)
+    {
+        var page = _comicPages[pageIndex];
+        return new ComicImageItem
+        {
+            PageIndex = pageIndex,
+            Path = page.Path,
+            DisplayWidth = displayWidth,
+            DisplayHeight = page.Height,
+            ItemMargin = itemMargin,
+            IsActive = false,
+            State = page.IsGif ? ComicLoadState.Gif : ComicLoadState.Idle,
+        };
+    }
+
+    private ComicImageItem? TryGetRealizedComicItem(int pageIndex)
+    {
+        if (pageIndex < _comicWindowStart || pageIndex > _comicWindowEnd)
+            return null;
+        var localIdx = pageIndex - _comicWindowStart;
+        if (localIdx < 0 || localIdx >= _comicItems.Count)
+            return null;
+        var item = _comicItems[localIdx];
+        return item.PageIndex == pageIndex ? item : null;
+    }
+
+    private void RebuildComicPageTops(int fromIndex = 0)
+    {
+        var count = _comicPages.Count;
+        if (_comicPageTops.Length != count + 1)
+        {
+            _comicPageTops = new double[count + 1];
+            fromIndex = 0;
+        }
+        if (count == 0)
+        {
+            _comicPageTops[0] = 0;
+            return;
+        }
+        fromIndex = Math.Clamp(fromIndex, 0, count);
+        if (fromIndex == 0)
+            _comicPageTops[0] = 0;
+
+        var gap = GetItemVerticalGap();
+        for (var i = fromIndex; i < count; i++)
+            _comicPageTops[i + 1] = _comicPageTops[i] + _comicPages[i].Height + gap;
+    }
+
+    private void UpdateComicSpacers()
+    {
+        var count = _comicPages.Count;
+        if (count == 0 || _comicWindowEnd < _comicWindowStart)
+        {
+            ComicTopSpacer.Height = 0;
+            ComicBottomSpacer.Height = 0;
+            return;
+        }
+
+        var topH = _comicWindowStart > 0 ? _comicPageTops[_comicWindowStart] : 0;
+        var bottomH = _comicWindowEnd + 1 < count
+            ? Math.Max(0, _comicPageTops[count] - _comicPageTops[_comicWindowEnd + 1])
+            : 0;
+
+        if (Math.Abs(ComicTopSpacer.Height - topH) >= 0.01)
+            ComicTopSpacer.Height = topH;
+        if (Math.Abs(ComicBottomSpacer.Height - bottomH) >= 0.01)
+            ComicBottomSpacer.Height = bottomH;
+    }
+
+    private int GetComicPageIndexAtOffset(double offset)
+    {
+        var count = _comicPages.Count;
+        if (count == 0) return 0;
+        if (offset <= 0) return 0;
+        if (offset >= _comicPageTops[count]) return count - 1;
+
+        int lo = 0, hi = count - 1;
+        while (lo < hi)
+        {
+            var mid = lo + ((hi - lo + 1) >> 1);
+            if (_comicPageTops[mid] <= offset)
+                lo = mid;
+            else
+                hi = mid - 1;
+        }
+        return lo;
+    }
+
+    /// <summary>将可视化树中的页面控件增量同步到 [targetStart .. targetEnd]，仅实例化窗口内页面。</summary>
+    private void EnsureComicVirtualWindow(int targetStart, int targetEnd)
+    {
+        var count = _comicPages.Count;
+        if (count == 0) return;
+
+        targetStart = Math.Clamp(targetStart, 0, count - 1);
+        targetEnd = Math.Clamp(targetEnd, targetStart, count - 1);
+
+        var oldStart = _comicWindowStart;
+        var oldEnd = _comicWindowEnd;
+
+        if (oldEnd >= oldStart && targetStart == oldStart && targetEnd == oldEnd)
+        {
+            UpdateComicSpacers();
+            return;
+        }
+
+        var displayWidth = _comicCurrentDisplayWidth > 0 ? _comicCurrentDisplayWidth : GetComicDisplayWidth();
+        var itemMargin = GetComicItemMargin();
+
+        // 若新旧窗口无重叠或当前为空，直接整段替换。
+        if (oldEnd < oldStart || targetEnd < oldStart || targetStart > oldEnd)
+        {
+            foreach (var old in _comicItems)
+                ReleaseComicItem(old);
+            _comicItems.Clear();
+
+            for (var i = targetStart; i <= targetEnd; i++)
+                _comicItems.Add(CreateComicImageItem(i, displayWidth, itemMargin));
+
+            _comicWindowStart = targetStart;
+            _comicWindowEnd = targetEnd;
+            UpdateComicSpacers();
+            return;
+        }
+
+        // 重叠窗口：仅移除离屏项、插入新入屏项，完整保留重叠区控件与已解码图像（零闪烁）。
+        while (oldEnd > targetEnd && _comicItems.Count > 0)
+        {
+            var lastIdx = _comicItems.Count - 1;
+            ReleaseComicItem(_comicItems[lastIdx]);
+            _comicItems.RemoveAt(lastIdx);
+            oldEnd--;
+        }
+
+        while (oldStart < targetStart && _comicItems.Count > 0)
+        {
+            ReleaseComicItem(_comicItems[0]);
+            _comicItems.RemoveAt(0);
+            oldStart++;
+        }
+
+        for (var i = oldStart - 1; i >= targetStart; i--)
+        {
+            _comicItems.Insert(0, CreateComicImageItem(i, displayWidth, itemMargin));
+        }
+
+        for (var i = oldEnd + 1; i <= targetEnd; i++)
+        {
+            _comicItems.Add(CreateComicImageItem(i, displayWidth, itemMargin));
+        }
+
+        _comicWindowStart = targetStart;
+        _comicWindowEnd = targetEnd;
+        UpdateComicSpacers();
+    }
+
     private async Task LoadComicModeAsync(int startIndex = 0, CancellationToken ct = default)
     {
         ComicScroll.ScrollChanged -= ComicScroll_OnScrollChanged;
-        _comicItems.Clear();
-        _heightsComputed = false;
-        _lastComicDisplayedIndex = -1;
+        ClearComicState();
+
+        if (_imageFiles.Count == 0) return;
 
         var displayWidth = GetComicDisplayWidth();
         var decodeWidth = GetComicDecodeWidth(displayWidth);
-        var itemMargin = GetComicItemMargin();
+        _comicCurrentDisplayWidth = displayWidth;
+        var estimatedHeight = displayWidth * DefaultEstimatedAspectRatio;
 
-        startIndex = Math.Clamp(startIndex, 0, Math.Max(0, _imageFiles.Count - 1));
-        var initFirst = Math.Max(0, startIndex - Math.Clamp(_config.PreloadUpCount, 0, 50));
-        var initLast = Math.Min(_imageFiles.Count - 1, startIndex + Math.Clamp(_config.PreloadDownCount, 0, 50));
-
+        // 仅构建纯内存轻量元数据列表，不创建全量 WPF 控件，也不扫描全文件夹文件头。
+        _comicPages.Capacity = _imageFiles.Count;
         for (var i = 0; i < _imageFiles.Count; i++)
         {
             var path = _imageFiles[i];
-            _comicItems.Add(new ComicImageItem
+            _comicPages.Add(new ComicPageInfo
             {
                 Path = path,
-                DisplayWidth = displayWidth,
-                ItemMargin = itemMargin,
-                IsActive = i >= initFirst && i <= initLast,
-                State = IsGifPath(path) ? ComicLoadState.Gif : ComicLoadState.Idle,
+                Height = estimatedHeight,
+                HeightMeasured = false,
+                AspectRatio = DefaultEstimatedAspectRatio,
+                IsGif = IsGifPath(path),
             });
         }
+        RebuildComicPageTops(0);
 
         if (ct.IsCancellationRequested) return;
 
-        if (startIndex <= 0)
+        startIndex = Math.Clamp(startIndex, 0, _comicPages.Count - 1);
+        var up = Math.Clamp(_config.PreloadUpCount, 0, 50);
+        var down = Math.Clamp(_config.PreloadDownCount, 0, 50);
+        var initRealizeFirst = Math.Max(0, startIndex - up - 2);
+        var initRealizeLast = Math.Min(_comicPages.Count - 1, startIndex + down + 2);
+        EnsureComicVirtualWindow(initRealizeFirst, initRealizeLast);
+
+        // 先立即解码并显示起始页（无论起始页是第 1 张还是第 5000 张均秒开）。
+        await LoadComicItemAsync(startIndex, decodeWidth, ct);
+        if (ct.IsCancellationRequested) return;
+
+        ComicScroll.UpdateLayout();
+        var startOffset = _comicPageTops[startIndex];
+        _isAdjustingComicScroll = true;
+        try
         {
-            if (_comicItems.Count > 0)
-                await LoadComicItemAsync(0, decodeWidth, ct);
-
-            if (ct.IsCancellationRequested) return;
-
-            ComicScroll.ScrollToVerticalOffset(0);
-            ComicScroll.ScrollChanged -= ComicScroll_OnScrollChanged;
-            ComicScroll.ScrollChanged += ComicScroll_OnScrollChanged;
-            _scrollVelocity = 0;
-
-            _ = PrecomputeHeightsAsync(displayWidth, ct);
-            _ = LoadNearbyPagesAsync(0, decodeWidth, ct);
-
-            UpdateComicIndicators(0);
+            ComicScroll.ScrollToVerticalOffset(startOffset);
+            _lastScrollCheckOffset = startOffset;
         }
-        else
+        finally
         {
-            await PrecomputeHeightsAsync(displayWidth, ct);
-            if (ct.IsCancellationRequested) return;
-
-            var end = Math.Min(startIndex + 3, _comicItems.Count);
-            for (var i = startIndex; i < end; i++)
-            {
-                await LoadComicItemAsync(i, decodeWidth, ct);
-                if (ct.IsCancellationRequested) return;
-            }
-
-            ComicScroll.ScrollChanged -= ComicScroll_OnScrollChanged;
-            ComicScroll.ScrollChanged += ComicScroll_OnScrollChanged;
-            _scrollVelocity = 0;
-
-            await Dispatcher.InvokeAsync(
-                () => ScrollComicToIndex(startIndex), DispatcherPriority.Loaded);
-
-            UpdateComicIndicators(startIndex);
+            _isAdjustingComicScroll = false;
         }
+
+        _scrollVelocity = 0;
+        ComicScroll.ScrollChanged -= ComicScroll_OnScrollChanged;
+        ComicScroll.ScrollChanged += ComicScroll_OnScrollChanged;
+
+        UpdateComicIndicators(startIndex);
+        SyncComicVirtualWindow(forceLoad: true);
     }
 
-    private async Task LoadNearbyPagesAsync(int center, int decodeWidth, CancellationToken ct = default)
-    {
-        var down = Math.Max(0, _config.PreloadDownCount);
-        var end = Math.Min(_comicItems.Count - 1, center + down);
-        for (var i = Math.Max(0, center + 1); i <= end; i++)
-        {
-            if (ct.IsCancellationRequested) return;
-            await LoadComicItemAsync(i, decodeWidth, ct);
-        }
-    }
-
-    private double _lastReleaseOffset = double.NaN;
     private double _lastScrollCheckOffset = double.NaN;
-    private const double ReleaseThrottlePixels = 300.0;
 
     private Thickness GetComicItemMargin()
     {
@@ -732,57 +903,124 @@ public partial class MainWindow : Window
 
     private int GetComicCurrentImageIndex()
     {
-        if (_comicItems.Count == 0) return 0;
+        if (_comicPages.Count == 0) return 0;
         var probeOffset = ComicScroll.VerticalOffset + Math.Min(ComicScroll.ViewportHeight * 0.35, 220);
-        var gap = GetItemVerticalGap();
-        double accum = 0;
-        for (var i = 0; i < _comicItems.Count; i++)
-        {
-            accum += _comicItems[i].DisplayHeight + gap;
-            if (probeOffset < accum) return i;
-        }
-        return _comicItems.Count - 1;
+        return GetComicPageIndexAtOffset(probeOffset);
     }
 
     private void ScrollComicToIndex(int index)
     {
-        if (_comicItems.Count == 0) return;
-        index = Math.Clamp(index, 0, _comicItems.Count - 1);
-        ComicScroll.UpdateLayout();
-        var gap = GetItemVerticalGap();
-        double offset = 0;
-        for (var i = 0; i < index; i++)
-            offset += _comicItems[i].DisplayHeight + gap;
+        if (_comicPages.Count == 0) return;
+        index = Math.Clamp(index, 0, _comicPages.Count - 1);
 
-        ComicScroll.ScrollToVerticalOffset(offset);
+        var up = Math.Clamp(_config.PreloadUpCount, 0, 50);
+        var down = Math.Clamp(_config.PreloadDownCount, 0, 50);
+        EnsureComicVirtualWindow(
+            Math.Max(0, index - up - 2),
+            Math.Min(_comicPages.Count - 1, index + down + 2));
+
+        ComicScroll.UpdateLayout();
+        var offset = _comicPageTops[index];
+
+        _isAdjustingComicScroll = true;
+        try
+        {
+            ComicScroll.ScrollToVerticalOffset(offset);
+            _lastScrollCheckOffset = offset;
+        }
+        finally
+        {
+            _isAdjustingComicScroll = false;
+        }
+
         UpdateComicIndicators(index);
+        SyncComicVirtualWindow(forceLoad: true);
     }
 
-    private async Task PrecomputeHeightsAsync(double displayWidth, CancellationToken ct = default)
+    /// <summary>写回单页真实宽高比并增量更新前缀和；若该页在当前视口之上，同步补偿滚动偏移防跳动。</summary>
+    private void ApplyMeasuredPageHeight(int pageIndex, int pixelWidth, int pixelHeight, int epoch)
     {
-        var items = _comicItems.ToList();
-        var epoch = _loadEpoch;
-        const int chunkSize = 16;
+        if (epoch != _loadEpoch || pageIndex < 0 || pageIndex >= _comicPages.Count) return;
+        if (pixelWidth <= 0 || pixelHeight <= 0) return;
 
-        for (var start = 0; start < items.Count; start += chunkSize)
+        var page = _comicPages[pageIndex];
+        var aspect = (double)pixelHeight / pixelWidth;
+        var displayWidth = _comicCurrentDisplayWidth > 0 ? _comicCurrentDisplayWidth : GetComicDisplayWidth();
+        var newHeight = displayWidth * aspect;
+        var oldHeight = page.Height;
+
+        page.AspectRatio = aspect;
+        page.HeightMeasured = true;
+        page.HeightMeasuring = false;
+        page.Height = newHeight;
+
+        var delta = newHeight - oldHeight;
+        if (Math.Abs(delta) < 0.5) return;
+
+        var currentOffset = ComicScroll.VerticalOffset;
+        var pageBottomBefore = _comicPageTops[pageIndex] + oldHeight;
+        var isAboveViewport = currentOffset > 0 && pageBottomBefore <= currentOffset + 1.0;
+
+        for (var k = pageIndex + 1; k <= _comicPages.Count; k++)
+            _comicPageTops[k] += delta;
+
+        var realized = TryGetRealizedComicItem(pageIndex);
+        if (realized != null)
+            realized.DisplayHeight = newHeight;
+
+        UpdateComicSpacers();
+
+        if (isAboveViewport)
         {
-            if (ct.IsCancellationRequested || epoch != _loadEpoch) return;
-            var chunk = items.Skip(start).Take(chunkSize).ToList();
-            double[] heights;
+            var adjusted = Math.Max(0, currentOffset + delta);
+            _isAdjustingComicScroll = true;
             try
             {
-                heights = await Task.Run(() =>
-                {
-                    var result = new double[chunk.Count];
-                    for (var i = 0; i < chunk.Count; i++)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        var size = ImageLoaderService.GetPixelSize(chunk[i].Path);
-                        if (size.Width > 0 && size.Height > 0)
-                            result[i] = displayWidth * size.Height / size.Width;
-                    }
-                    return result;
-                }, ct);
+                ComicScroll.ScrollToVerticalOffset(adjusted);
+                _lastScrollCheckOffset = adjusted;
+            }
+            finally
+            {
+                _isAdjustingComicScroll = false;
+            }
+        }
+    }
+
+    /// <summary>仅按需预测视口前后小范围内的页面真实高度，避免对超大文件夹做全量磁盘扫描。</summary>
+    private void ScheduleNearbyHeightPremeasure(int visibleFirst, int visibleLast, CancellationToken ct)
+    {
+        var count = _comicPages.Count;
+        if (count == 0) return;
+
+        var start = Math.Max(0, visibleFirst - 8);
+        var end = Math.Min(count - 1, visibleLast + 16);
+
+        List<(int Index, string Path)>? toMeasure = null;
+        for (var i = start; i <= end; i++)
+        {
+            var page = _comicPages[i];
+            if (!page.HeightMeasured && !page.HeightMeasuring)
+            {
+                page.HeightMeasuring = true;
+                toMeasure ??= [];
+                toMeasure.Add((i, page.Path));
+            }
+        }
+
+        if (toMeasure == null || toMeasure.Count == 0) return;
+        _ = MeasurePageHeightsBatchAsync(toMeasure, _loadEpoch, ct);
+    }
+
+    private async Task MeasurePageHeightsBatchAsync(
+        List<(int Index, string Path)> targets, int epoch, CancellationToken ct)
+    {
+        foreach (var (idx, path) in targets)
+        {
+            if (ct.IsCancellationRequested || epoch != _loadEpoch) return;
+            SizeInt size;
+            try
+            {
+                size = await Task.Run(() => ImageLoaderService.GetPixelSize(path), ct);
             }
             catch (OperationCanceledException)
             {
@@ -790,24 +1028,22 @@ public partial class MainWindow : Window
             }
 
             if (ct.IsCancellationRequested || epoch != _loadEpoch) return;
-
-            for (var i = 0; i < chunk.Count; i++)
+            if (size.Width > 0 && size.Height > 0)
             {
-                if (heights[i] <= 0) continue;
-                var idx = start + i;
-                if (idx < _comicItems.Count && ReferenceEquals(_comicItems[idx], chunk[i]))
-                    chunk[i].DisplayHeight = heights[i];
+                ApplyMeasuredPageHeight(idx, size.Width, size.Height, epoch);
+            }
+            else if (idx >= 0 && idx < _comicPages.Count)
+            {
+                _comicPages[idx].HeightMeasured = true;
+                _comicPages[idx].HeightMeasuring = false;
             }
         }
-
-        if (!ct.IsCancellationRequested && epoch == _loadEpoch)
-            _heightsComputed = true;
     }
 
-    private async Task LoadComicItemAsync(int idx, int decodeWidth, CancellationToken ct = default)
+    private async Task LoadComicItemAsync(int pageIndex, int decodeWidth, CancellationToken ct = default)
     {
-        if (idx < 0 || idx >= _comicItems.Count) return;
-        var item = _comicItems[idx];
+        var item = TryGetRealizedComicItem(pageIndex);
+        if (item == null) return;
 
         if (item.State is ComicLoadState.Loading or ComicLoadState.Loaded or ComicLoadState.Failed)
             return;
@@ -818,8 +1054,9 @@ public partial class MainWindow : Window
         if (item.State == ComicLoadState.Gif || IsGifPath(path))
         {
             item.State = ComicLoadState.Gif;
-            if (item.DisplayHeight <= 0)
+            if (!_comicPages[pageIndex].HeightMeasured)
             {
+                _comicPages[pageIndex].HeightMeasuring = true;
                 SizeInt size;
                 try
                 {
@@ -827,26 +1064,37 @@ public partial class MainWindow : Window
                 }
                 catch (OperationCanceledException)
                 {
+                    if (epoch == _loadEpoch && pageIndex < _comicPages.Count)
+                        _comicPages[pageIndex].HeightMeasuring = false;
                     return;
                 }
                 if (ct.IsCancellationRequested || epoch != _loadEpoch) return;
-                if (idx >= _comicItems.Count || !ReferenceEquals(_comicItems[idx], item)) return;
                 if (size.Width > 0 && size.Height > 0)
-                    item.DisplayHeight = item.DisplayWidth * size.Height / size.Width;
+                    ApplyMeasuredPageHeight(pageIndex, size.Width, size.Height, epoch);
+                else if (pageIndex < _comicPages.Count)
+                {
+                    _comicPages[pageIndex].HeightMeasured = true;
+                    _comicPages[pageIndex].HeightMeasuring = false;
+                }
             }
             return;
         }
 
         item.State = ComicLoadState.Loading;
+        item.CancelPendingLoad();
+        var itemCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        item.LoadCts = itemCts;
+        var itemCt = itemCts.Token;
+
         try
         {
-            var bmp = await ImageLoaderService.LoadAsync(path, decodeWidth, ct);
-            if (ct.IsCancellationRequested || epoch != _loadEpoch)
+            var bmp = await ImageLoaderService.LoadAsync(path, decodeWidth, itemCt);
+            if (itemCt.IsCancellationRequested || epoch != _loadEpoch)
             {
                 if (item.Source == null) item.State = ComicLoadState.Idle;
                 return;
             }
-            if (idx >= _comicItems.Count || !ReferenceEquals(_comicItems[idx], item)) return;
+            if (!ReferenceEquals(TryGetRealizedComicItem(pageIndex), item)) return;
 
             if (bmp == null)
             {
@@ -854,56 +1102,94 @@ public partial class MainWindow : Window
                 return;
             }
 
-            if (item.DisplayHeight <= 0 && bmp.PixelWidth > 0 && bmp.PixelHeight > 0)
-                item.DisplayHeight = item.DisplayWidth * bmp.PixelHeight / bmp.PixelWidth;
+            if (bmp.PixelWidth > 0 && bmp.PixelHeight > 0)
+                ApplyMeasuredPageHeight(pageIndex, bmp.PixelWidth, bmp.PixelHeight, epoch);
 
             item.Source = bmp;
             item.State = ComicLoadState.Loaded;
         }
+        catch (OperationCanceledException)
+        {
+            if (epoch == _loadEpoch && ReferenceEquals(TryGetRealizedComicItem(pageIndex), item) && item.Source == null)
+                item.State = ComicLoadState.Idle;
+        }
         catch
         {
-            if (epoch == _loadEpoch && idx < _comicItems.Count && ReferenceEquals(_comicItems[idx], item))
+            if (epoch == _loadEpoch && ReferenceEquals(TryGetRealizedComicItem(pageIndex), item))
                 item.State = ComicLoadState.Failed;
         }
     }
 
     private void ComicScroll_OnScrollChanged(object sender, ScrollChangedEventArgs e)
     {
-        if (_loadCts.IsCancellationRequested || _comicItems.Count == 0) return;
+        if (_isAdjustingComicScroll || _loadCts.IsCancellationRequested || _comicPages.Count == 0) return;
         if (ComicScroll.ViewportHeight <= 0) return;
 
-        // 节流：惯性滑行时每移动 >= 48px 才扫描一次页码与预加载窗口，极大降低高刷屏每帧 UI 线程开销。
+        // 节流：惯性滑行时每移动 >= 48px 才扫描一次页码与虚拟窗口，降低高刷屏每帧 UI 线程开销。
         var offset = ComicScroll.VerticalOffset;
         if (!double.IsNaN(_lastScrollCheckOffset) &&
             Math.Abs(offset - _lastScrollCheckOffset) < 48.0)
             return;
         _lastScrollCheckOffset = offset;
 
+        SyncComicVirtualWindow(forceLoad: false);
+    }
+
+    /// <summary>同步虚拟窗口范围、释放窗口外位图/GIF、并触发窗口内未解码页面的按需加载。</summary>
+    private void SyncComicVirtualWindow(bool forceLoad = false)
+    {
+        if (_loadCts.IsCancellationRequested || _comicPages.Count == 0) return;
+
+        var viewportH = ComicScroll.ViewportHeight > 0
+            ? ComicScroll.ViewportHeight
+            : Math.Max(400, ContentHost.ActualHeight);
+        var offset = ComicScroll.VerticalOffset;
+
+        var visibleFirst = GetComicPageIndexAtOffset(offset);
+        var visibleLast = GetComicPageIndexAtOffset(offset + viewportH);
         var center = GetComicCurrentImageIndex();
         if (center != _lastComicDisplayedIndex)
             UpdateComicIndicators(center);
 
         var up = Math.Clamp(_config.PreloadUpCount, 0, 50);
         var down = Math.Clamp(_config.PreloadDownCount, 0, 50);
-        var first = Math.Max(0, center - up);
-        var last = Math.Min(_comicItems.Count - 1, center + down);
+        var loadFirst = Math.Max(0, visibleFirst - up);
+        var loadLast = Math.Min(_comicPages.Count - 1, visibleLast + down);
 
-        if (double.IsNaN(_lastReleaseOffset) ||
-            Math.Abs(offset - _lastReleaseOffset) >= ReleaseThrottlePixels)
-        {
-            UpdateComicActiveWindow(first, last);
-            _lastReleaseOffset = offset;
-        }
+        // 在预加载范围外再留 2 页视觉缓冲，避免临界点微幅来回滚动频繁增删控件。
+        const int visualBuffer = 2;
+        var realizeFirst = Math.Max(0, loadFirst - visualBuffer);
+        var realizeLast = Math.Min(_comicPages.Count - 1, loadLast + visualBuffer);
 
-        var decodeWidth = GetComicDecodeWidth(GetComicDisplayWidth());
+        EnsureComicVirtualWindow(realizeFirst, realizeLast);
+
+        var displayWidth = _comicCurrentDisplayWidth > 0 ? _comicCurrentDisplayWidth : GetComicDisplayWidth();
+        var decodeWidth = GetComicDecodeWidth(displayWidth);
         var ct = _loadCts.Token;
-        for (var i = first; i <= last; i++)
+
+        for (var i = _comicWindowStart; i <= _comicWindowEnd; i++)
         {
-            var item = _comicItems[i];
+            var item = TryGetRealizedComicItem(i);
+            if (item == null) continue;
+
+            var inLoadRange = i >= loadFirst && i <= loadLast;
+            if (!inLoadRange)
+            {
+                if (item.State == ComicLoadState.Gif && item.IsActive)
+                    item.IsActive = false;
+                if (item.Source != null || item.State == ComicLoadState.Loading)
+                {
+                    item.CancelPendingLoad();
+                    item.Source = null;
+                    item.State = ComicLoadState.Idle;
+                }
+                continue;
+            }
+
             if (item.State == ComicLoadState.Gif)
             {
                 if (!item.IsActive) item.IsActive = true;
-                if (item.DisplayHeight <= 0)
+                if (!_comicPages[i].HeightMeasured)
                     _ = LoadComicItemAsync(i, decodeWidth, ct);
             }
             else if (item.State == ComicLoadState.Idle)
@@ -911,44 +1197,24 @@ public partial class MainWindow : Window
                 _ = LoadComicItemAsync(i, decodeWidth, ct);
             }
         }
-    }
 
-    /// <summary>同步滑动窗口：释放窗口外静态图的 Source 与 GIF 的帧缓存，静态图不触发 IsActive 通知。</summary>
-    private void UpdateComicActiveWindow(int first, int last)
-    {
-        for (var i = 0; i < _comicItems.Count; i++)
-        {
-            var item = _comicItems[i];
-            if (i < first || i > last)
-            {
-                if (item.State == ComicLoadState.Gif && item.IsActive)
-                    item.IsActive = false;
-                if (item.Source != null)
-                {
-                    item.Source = null;
-                    item.State = ComicLoadState.Idle;
-                }
-            }
-            else if (item.State == ComicLoadState.Gif && !item.IsActive)
-            {
-                item.IsActive = true;
-            }
-        }
+        if (forceLoad || visibleLast >= 0)
+            ScheduleNearbyHeightPremeasure(visibleFirst, visibleLast, ct);
     }
 
     private void UpdateComicIndicators(int idx)
     {
-        if (_comicItems.Count == 0)
+        if (_comicPages.Count == 0)
         {
             _lastComicDisplayedIndex = -1;
             TitleFileName.Text = "";
             TopPageIndicator.Text = "";
             return;
         }
-        idx = Math.Clamp(idx, 0, _comicItems.Count - 1);
+        idx = Math.Clamp(idx, 0, _comicPages.Count - 1);
         _lastComicDisplayedIndex = idx;
-        var name = Path.GetFileName(_comicItems[idx].Path);
-        var pageText = $"{idx + 1}/{_comicItems.Count}";
+        var name = Path.GetFileName(_comicPages[idx].Path);
+        var pageText = $"{idx + 1}/{_comicPages.Count}";
         TitleFileName.Text = name;
         TopPageIndicator.Text = pageText;
         if (!_isFullscreen)
@@ -979,7 +1245,7 @@ public partial class MainWindow : Window
     /// <summary>Ctrl+滚轮防抖缩放：立即等比缩放视图，停止滚动 180ms 后统一存盘并重解码。</summary>
     private void ScheduleComicWidthUpdate()
     {
-        if (_comicItems.Count > 0)
+        if (_comicPages.Count > 0)
             ResizeComicDisplay();
 
         if (_widthDebounceTimer == null)
@@ -989,7 +1255,7 @@ public partial class MainWindow : Window
             {
                 _widthDebounceTimer.Stop();
                 ConfigService.Save(_config);
-                if (_config.Mode == ViewMode.Comic && _comicItems.Count > 0)
+                if (_config.Mode == ViewMode.Comic && _comicPages.Count > 0)
                     await RedecodeNearbyComicPagesAsync();
             };
         }
@@ -1009,17 +1275,17 @@ public partial class MainWindow : Window
         var decodeWidth = GetComicDecodeWidth(displayWidth);
         var currentIndex = GetComicCurrentImageIndex();
 
-        var first = Math.Max(0, currentIndex - 2);
-        var last = Math.Min(_comicItems.Count - 1, currentIndex + 3);
+        var first = Math.Max(_comicWindowStart, currentIndex - 2);
+        var last = Math.Min(_comicWindowEnd, currentIndex + 3);
         for (var i = first; i <= last; i++)
         {
             if (ct.IsCancellationRequested || epoch != _loadEpoch) return;
-            var item = _comicItems[i];
-            if (item.State == ComicLoadState.Gif || IsGifPath(item.Path)) continue;
+            var item = TryGetRealizedComicItem(i);
+            if (item == null || item.State == ComicLoadState.Gif || IsGifPath(item.Path)) continue;
 
             var bmp = await ImageLoaderService.LoadAsync(item.Path, decodeWidth, ct);
             if (bmp == null || ct.IsCancellationRequested || epoch != _loadEpoch) continue;
-            if (i >= _comicItems.Count || !ReferenceEquals(_comicItems[i], item)) return;
+            if (!ReferenceEquals(TryGetRealizedComicItem(i), item)) continue;
             item.Source = bmp;
             item.State = ComicLoadState.Loaded;
         }
@@ -1031,25 +1297,44 @@ public partial class MainWindow : Window
         foreach (var item in _comicItems)
             item.ItemMargin = gapMargin;
 
+        RebuildComicPageTops(0);
+        UpdateComicSpacers();
         ResizeComicDisplay();
         await RedecodeNearbyComicPagesAsync();
     }
 
     private void ResizeComicDisplay()
     {
-        if (_comicItems.Count == 0) return;
+        if (_comicPages.Count == 0) return;
 
         var currentIndex = GetComicCurrentImageIndex();
         var newWidth = GetComicDisplayWidth();
-        _lastStableMax = -1;
+        var oldWidth = _comicCurrentDisplayWidth;
+        _comicCurrentDisplayWidth = newWidth;
 
-        foreach (var item in _comicItems)
+        var scale = oldWidth > 0 ? newWidth / oldWidth : 1.0;
+        for (var i = 0; i < _comicPages.Count; i++)
         {
-            var oldWidth = item.DisplayWidth;
-            if (oldWidth > 0 && item.DisplayHeight > 0)
-                item.DisplayHeight *= newWidth / oldWidth;
-            item.DisplayWidth = newWidth;
+            var page = _comicPages[i];
+            if (page.HeightMeasured && page.AspectRatio > 0)
+                page.Height = newWidth * page.AspectRatio;
+            else if (oldWidth > 0)
+                page.Height *= scale;
+            else
+                page.Height = newWidth * DefaultEstimatedAspectRatio;
         }
+
+        RebuildComicPageTops(0);
+
+        for (var i = _comicWindowStart; i <= _comicWindowEnd; i++)
+        {
+            var item = TryGetRealizedComicItem(i);
+            if (item == null) continue;
+            item.DisplayWidth = newWidth;
+            item.DisplayHeight = _comicPages[i].Height;
+        }
+
+        UpdateComicSpacers();
 
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded,
             (Action)(() => ScrollComicToIndex(currentIndex)));
@@ -1322,16 +1607,10 @@ public partial class MainWindow : Window
             var removedIndex = _currentImageIndex;
             _imageFiles.RemoveAt(removedIndex);
 
-            if (removedIndex < _comicItems.Count &&
-                string.Equals(_comicItems[removedIndex].Path, path, StringComparison.OrdinalIgnoreCase))
+            if (_comicPages.Count > 0)
             {
-                _comicItems.RemoveAt(removedIndex);
-            }
-            else if (_comicItems.Count > 0)
-            {
-                var found = _comicItems.FirstOrDefault(x =>
-                    string.Equals(x.Path, path, StringComparison.OrdinalIgnoreCase));
-                if (found != null) _comicItems.Remove(found);
+                // 切回漫画模式时由 LoadComicModeAsync 按新列表毫秒级重建虚拟窗口，避免索引错位。
+                ClearComicState();
             }
 
             if (_currentImageIndex >= _imageFiles.Count)
@@ -1411,9 +1690,9 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_comicItems.Count == 0) { TitleFileName.Text = ""; return; }
+        if (_comicPages.Count == 0) { TitleFileName.Text = ""; return; }
         var idx = GetComicCurrentImageIndex();
-        TitleFileName.Text = Path.GetFileName(_comicItems[idx].Path);
+        TitleFileName.Text = Path.GetFileName(_comicPages[idx].Path);
     }
 
     #endregion
@@ -1561,7 +1840,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (_config.Mode == ViewMode.Comic && _comicItems.Count > 0)
+        if (_config.Mode == ViewMode.Comic && _comicPages.Count > 0)
         {
             var step = _config.ScrollStepPixels > 0 ? _config.ScrollStepPixels : 300;
             var lines = e.Delta / 120.0;
@@ -1650,7 +1929,7 @@ public partial class MainWindow : Window
 
     private void NudgeComicScroll(double deltaPixels)
     {
-        if (_comicItems.Count == 0) return;
+        if (_comicPages.Count == 0) return;
         _scrollVelocity += deltaPixels * (1 - ScrollFriction) * 60.0;
         _scrollVelocity = Math.Clamp(_scrollVelocity, -MaxScrollVelocity, MaxScrollVelocity);
         StartScrollAnimation();
@@ -1673,12 +1952,6 @@ public partial class MainWindow : Window
         var current = ComicScroll.VerticalOffset;
         var max = ComicScroll.ExtentHeight - ComicScroll.ViewportHeight;
         if (max < 0) max = 0;
-
-        if (current > max) max = current;
-        if (_lastStableMax < 0 || max >= _lastStableMax)
-            _lastStableMax = max;
-        else
-            max = _lastStableMax;
 
         double delta = 0;
         if (_scrollAnimating)
@@ -1708,7 +1981,7 @@ public partial class MainWindow : Window
         {
             next = max;
             if (_scrollVelocity > 0) _scrollVelocity = 0;
-            if (_autoScrolling && _heightsComputed)
+            if (_autoScrolling && _comicWindowEnd >= _comicPages.Count - 1)
                 SetAutoScroll(false);
         }
 
@@ -1727,14 +2000,14 @@ public partial class MainWindow : Window
 
     private bool IsAtComicLastPage()
     {
-        if (_comicItems.Count == 0) return true;
-        if (!_heightsComputed && _comicItems.Count > 1) return false;
+        if (_comicPages.Count == 0) return true;
+        if (_comicWindowEnd < _comicPages.Count - 1) return false;
         return ComicScroll.VerticalOffset + ComicScroll.ViewportHeight >= ComicScroll.ExtentHeight - 5;
     }
 
     private bool IsAtComicFirstPage()
     {
-        if (_comicItems.Count == 0) return true;
+        if (_comicPages.Count == 0) return true;
         return ComicScroll.VerticalOffset <= 5;
     }
 
@@ -2387,7 +2660,18 @@ public enum ComicLoadState
     Gif = 4,
 }
 
-/// <summary>漫画模式绑定的图片项。</summary>
+/// <summary>漫画模式轻量页面元数据（全量常驻内存，不绑定任何 WPF 视觉元素）。</summary>
+internal sealed class ComicPageInfo
+{
+    public string Path { get; init; } = "";
+    public double Height { get; set; }
+    public bool HeightMeasured { get; set; }
+    public bool HeightMeasuring { get; set; }
+    public double AspectRatio { get; set; }
+    public bool IsGif { get; init; }
+}
+
+/// <summary>漫画模式虚拟窗口内绑定的图片项。</summary>
 public sealed class ComicImageItem : INotifyPropertyChanged
 {
     private ImageSource? _source;
@@ -2396,8 +2680,21 @@ public sealed class ComicImageItem : INotifyPropertyChanged
     private Thickness _itemMargin = new(0, 2, 0, 2);
     private bool _isActive;
 
+    public int PageIndex { get; init; }
     public string Path { get; set; } = "";
     public ComicLoadState State { get; set; } = ComicLoadState.Idle;
+    internal CancellationTokenSource? LoadCts { get; set; }
+
+    internal void CancelPendingLoad()
+    {
+        var cts = LoadCts;
+        LoadCts = null;
+        if (cts != null)
+        {
+            try { cts.Cancel(); } catch { }
+            cts.Dispose();
+        }
+    }
 
     public bool IsActive
     {

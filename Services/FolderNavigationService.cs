@@ -14,6 +14,22 @@ public static class FolderNavigationService
     private static readonly HashSet<string> ImageExtSet =
         new(AppConfig.ImageExtensions, StringComparer.OrdinalIgnoreCase);
 
+    // 直接在 OS 目录枚举阶段跳过隐藏文件，避免对每个文件额外发起 File.GetAttributes 系统调用。
+    // 不过滤 System 属性，避免误屏蔽用户图片。
+    private static readonly EnumerationOptions ImageFileEnumOptions = new()
+    {
+        AttributesToSkip = FileAttributes.Hidden,
+        IgnoreInaccessible = true,
+        RecurseSubdirectories = false,
+    };
+
+    private static readonly EnumerationOptions SubFolderEnumOptions = new()
+    {
+        AttributesToSkip = FileAttributes.Hidden | FileAttributes.System,
+        IgnoreInaccessible = true,
+        RecurseSubdirectories = false,
+    };
+
     /// <summary>判断文件是否为支持的图片（按扩展名）。</summary>
     public static bool IsImageFile(string path)
     {
@@ -31,8 +47,7 @@ public static class FolderNavigationService
 
         try
         {
-            return Directory.EnumerateFiles(folder)
-                .Where(f => !IsHidden(f))
+            return Directory.EnumerateFiles(folder, "*", ImageFileEnumOptions)
                 .Where(IsImageFile)
                 .OrderByNaturalPath()
                 .ToList();
@@ -54,9 +69,9 @@ public static class FolderNavigationService
         try
         {
             var n = 0;
-            foreach (var f in Directory.EnumerateFiles(folder))
+            foreach (var f in Directory.EnumerateFiles(folder, "*", ImageFileEnumOptions))
             {
-                if (!IsHidden(f) && IsImageFile(f))
+                if (IsImageFile(f))
                     n++;
             }
             return n;
@@ -123,8 +138,7 @@ public static class FolderNavigationService
 
         try
         {
-            return Directory.EnumerateDirectories(folder)
-                .Where(d => !IsHiddenOrSystemDir(d))
+            return Directory.EnumerateDirectories(folder, "*", SubFolderEnumOptions)
                 .OrderByNaturalPath()
                 .ToList();
         }
@@ -145,9 +159,8 @@ public static class FolderNavigationService
 
         try
         {
-            return parent.EnumerateDirectories()
+            return parent.EnumerateDirectories("*", SubFolderEnumOptions)
                 .Select(d => d.FullName)
-                .Where(d => !IsHiddenOrSystemDir(d))
                 .OrderByNaturalPath()
                 .ToList();
         }
@@ -182,24 +195,23 @@ public static class FolderNavigationService
         return null;
     }
 
-    /// <summary>自然排序（Windows 资源管理器风格），正确处理数字。</summary>
+    /// <summary>自然排序（Windows 资源管理器风格），正确处理数字（仅提取一次文件名，避免 O(N log N) 重复分配）。</summary>
     private static IEnumerable<string> OrderByNaturalPath(this IEnumerable<string> paths)
     {
-        return paths.OrderBy(p => p, new NaturalStringComparer());
+        return paths.OrderBy(Path.GetFileName, NaturalNameComparer.Instance);
     }
 
-    /// <summary>自然字符串比较器。</summary>
-    private sealed class NaturalStringComparer : IComparer<string>
+    /// <summary>自然文件名比较器。</summary>
+    private sealed class NaturalNameComparer : IComparer<string?>
     {
+        public static readonly NaturalNameComparer Instance = new();
+
         public int Compare(string? x, string? y)
         {
             if (x is null && y is null) return 0;
             if (x is null) return -1;
             if (y is null) return 1;
-
-            var nx = Path.GetFileName(x);
-            var ny = Path.GetFileName(y);
-            return StrCmpLogicalW(nx, ny);
+            return StrCmpLogicalW(x, y);
         }
 
         [DllImport("shlwapi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
