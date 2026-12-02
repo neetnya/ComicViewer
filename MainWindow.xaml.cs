@@ -876,6 +876,7 @@ public partial class MainWindow : Window
         try
         {
             ComicScroll.ScrollToVerticalOffset(startOffset);
+            ComicScroll.UpdateLayout();
             _lastScrollCheckOffset = startOffset;
         }
         finally
@@ -888,7 +889,7 @@ public partial class MainWindow : Window
         ComicScroll.ScrollChanged += ComicScroll_OnScrollChanged;
 
         UpdateComicIndicators(startIndex);
-        SyncComicVirtualWindow(forceLoad: true);
+        SyncComicVirtualWindow(forceLoad: true, overrideOffset: startOffset);
     }
 
     private double _lastScrollCheckOffset = double.NaN;
@@ -926,6 +927,7 @@ public partial class MainWindow : Window
         try
         {
             ComicScroll.ScrollToVerticalOffset(offset);
+            ComicScroll.UpdateLayout();
             _lastScrollCheckOffset = offset;
         }
         finally
@@ -934,7 +936,7 @@ public partial class MainWindow : Window
         }
 
         UpdateComicIndicators(index);
-        SyncComicVirtualWindow(forceLoad: true);
+        SyncComicVirtualWindow(forceLoad: true, overrideOffset: offset);
     }
 
     /// <summary>写回单页真实宽高比并增量更新前缀和；若该页在当前视口之上，同步补偿滚动偏移防跳动。</summary>
@@ -1136,18 +1138,19 @@ public partial class MainWindow : Window
     }
 
     /// <summary>同步虚拟窗口范围、释放窗口外位图/GIF、并触发窗口内未解码页面的按需加载。</summary>
-    private void SyncComicVirtualWindow(bool forceLoad = false)
+    private void SyncComicVirtualWindow(bool forceLoad = false, double? overrideOffset = null)
     {
         if (_loadCts.IsCancellationRequested || _comicPages.Count == 0) return;
 
         var viewportH = ComicScroll.ViewportHeight > 0
             ? ComicScroll.ViewportHeight
             : Math.Max(400, ContentHost.ActualHeight);
-        var offset = ComicScroll.VerticalOffset;
+        var offset = overrideOffset ?? ComicScroll.VerticalOffset;
 
         var visibleFirst = GetComicPageIndexAtOffset(offset);
         var visibleLast = GetComicPageIndexAtOffset(offset + viewportH);
-        var center = GetComicCurrentImageIndex();
+        var probeOffset = offset + Math.Min(viewportH * 0.35, 220);
+        var center = GetComicPageIndexAtOffset(probeOffset);
         if (center != _lastComicDisplayedIndex)
             UpdateComicIndicators(center);
 
