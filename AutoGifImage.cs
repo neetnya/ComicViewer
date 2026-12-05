@@ -78,7 +78,8 @@ public sealed class AutoGifImage : Image
     private static void OnGifPathChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         var img = (AutoGifImage)d;
-        img.StopPlayback(clearSource: true);
+        // 切到静态图时先保留当前画面，等新图解码完由 StaticSource 替换，避免翻页瞬间闪白。
+        img.StopPlayback(clearSource: IsGif(e.NewValue as string));
         img.TryStart();
     }
 

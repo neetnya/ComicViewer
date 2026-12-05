@@ -1441,31 +1441,30 @@ public partial class MainWindow : Window
         SecondaryImage.StaticSource = null;
         SecondaryImage.Visibility = Visibility.Collapsed;
         _currentImageCountShown = 1;
+        _pendingImageIndex = -1;
+        _pendingPrimaryPath = null;
+        _pendingSecondaryPath = null;
     }
 
     private async Task ShowImageAsync(int index, CancellationToken ct = default)
     {
         if (index < 0 || index >= _imageFiles.Count) return;
         _currentImageIndex = index;
-        var epoch = _loadEpoch;
 
         bool useDual = _config.DualPageMode && index + 1 < _imageFiles.Count;
         _currentImageCountShown = useDual ? 2 : 1;
-
-        string primaryPath;
-        string? secondaryPath;
 
         if (useDual)
         {
             if (_config.RightToLeft)
             {
-                primaryPath = _imageFiles[index + 1];
-                secondaryPath = _imageFiles[index];
+                _pendingPrimaryPath = _imageFiles[index + 1];
+                _pendingSecondaryPath = _imageFiles[index];
             }
             else
             {
-                primaryPath = _imageFiles[index];
-                secondaryPath = _imageFiles[index + 1];
+                _pendingPrimaryPath = _imageFiles[index];
+                _pendingSecondaryPath = _imageFiles[index + 1];
             }
             PrimaryImage.HorizontalAlignment = HorizontalAlignment.Right;
             SecondaryImage.HorizontalAlignment = HorizontalAlignment.Left;
@@ -1474,8 +1473,8 @@ public partial class MainWindow : Window
         }
         else
         {
-            primaryPath = _imageFiles[index];
-            secondaryPath = null;
+            _pendingPrimaryPath = _imageFiles[index];
+            _pendingSecondaryPath = null;
             PrimaryImage.HorizontalAlignment = HorizontalAlignment.Center;
             SecondaryImage.Visibility = Visibility.Collapsed;
             SecondaryImage.GifPath = null;
@@ -1483,35 +1482,102 @@ public partial class MainWindow : Window
             RightImageCol.Width = GridLength.Auto;
         }
 
+        // 页码与文件名立即跟随请求，不必等解码完成，按住方向键时不会“追不上”。
+        UpdateStatus();
+        UpdateCurrentFileName();
+
+        _pendingImageIndex = index;
+        await RunImageDisplayPumpAsync();
+    }
+
+    /// <summary>
+    /// 图片模式串行显示泵：一次只解码/显示一个请求，期间到达的新请求直接覆盖旧请求。
+    /// 快速连按时只有最后一次会真正解码显示，避免大量全分辨率解码堆积把界面拖卡。
+    /// </summary>
+    private async Task RunImageDisplayPumpAsync()
+    {
+        while (true)
+        {
+            if (_imagePumpRunning) return;
+            _imagePumpRunning = true;
+            try
+            {
+                while (true)
+                {
+                    var ct = _loadToken;
+                    if (ct.IsCancellationRequested) break;
+
+                    var index = _pendingImageIndex;
+                    if (index < 0) break;
+                    _pendingImageIndex = -1;
+
+                    var primaryPath = _pendingPrimaryPath;
+                    if (primaryPath == null) break;
+
+                    var secondaryPath = _pendingSecondaryPath;
+                    await DisplayImageAsync(index, primaryPath, secondaryPath, _loadEpoch, ct);
+                }
+            }
+            finally
+            {
+                _imagePumpRunning = false;
+            }
+
+            // 泵运行期间新请求可能被直接丢弃（例如切目录换了取消令牌），这里补跑一次。
+            if (_pendingImageIndex < 0 || _loadToken.IsCancellationRequested) return;
+        }
+    }
+
+    private async Task DisplayImageAsync(int index, string primaryPath, string? secondaryPath,
+        int epoch, CancellationToken ct)
+    {
         var loadPrimary = LoadIntoSingleControlAsync(PrimaryImage, primaryPath, epoch, index, ct);
         var loadSecondary = secondaryPath != null
             ? LoadIntoSingleControlAsync(SecondaryImage, secondaryPath, epoch, index, ct)
             : Task.CompletedTask;
-
         await Task.WhenAll(loadPrimary, loadSecondary);
-        if (ct.IsCancellationRequested || epoch != _loadEpoch || _currentImageIndex != index)
-            return;
 
+        if (ct.IsCancellationRequested || epoch != _loadEpoch) return;
+        if (index != _currentImageIndex) return;
+
+        // 只有当前请求仍是最新页时才复位视图，避免快速翻页时在旧页上闪一下。
         _imageRotation = 0;
         ResetImageZoomAndPan();
-        UpdateStatus();
-        UpdateCurrentFileName();
     }
 
     private async Task LoadIntoSingleControlAsync(AutoGifImage target, string path,
         int epoch, int expectedIndex, CancellationToken ct)
     {
-        target.GifPath = path;
+        if (ct.IsCancellationRequested || epoch != _loadEpoch) return;
+        // 追得太远的旧请求直接放弃；只落后几页时仍然画出来，按住 Enter 时才有连续翻页的观感。
+        if (Math.Abs(expectedIndex - _currentImageIndex) > 8) return;
+
+        if (!string.Equals(target.GifPath, path, StringComparison.Ordinal))
+            target.GifPath = path;
+
         if (IsGifPath(path))
         {
             target.StaticSource = null;
             return;
         }
 
-        var bmp = await ImageLoaderService.LoadAsync(path, 0, ct);
-        if (ct.IsCancellationRequested || epoch != _loadEpoch || _currentImageIndex != expectedIndex)
-            return;
+        // 按显示宽度解码而不是整张原图：漫画扫描件动辄 4000×6000，全分辨率解码一次就是上百 MB，
+        // 快速翻页时解码 + 内存双重吃紧。这里保留 1.5 倍余量，缩小显示与适度放大都还清晰。
+        var bmp = await ImageLoaderService.LoadAsync(path, GetImageDecodeWidth(), ct);
+        if (bmp == null || ct.IsCancellationRequested || epoch != _loadEpoch) return;
+        if (Math.Abs(expectedIndex - _currentImageIndex) > 8) return;
+
         target.StaticSource = bmp;
+    }
+
+    /// <summary>图片模式解码宽度：以可视区宽度为基准留 1.5 倍余量。</summary>
+    private int GetImageDecodeWidth()
+    {
+        var w = ContentHost.ActualWidth;
+        if (w <= 0) w = ActualWidth - 240;
+        if (w <= 0) w = SystemParameters.PrimaryScreenWidth;
+        var px = (int)Math.Round(w * Math.Max(1.0, _dpiScaleX) * 1.5);
+        return Math.Clamp(px, 256, 3840);
     }
 
     private void ApplyImageFitAndTransform()
