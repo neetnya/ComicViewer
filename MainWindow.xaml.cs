@@ -52,6 +52,19 @@ public partial class MainWindow : Window
     private bool _isDeleting;
     private bool _suppressJumpSlider;
 
+    // 图片模式显示泵：同一时刻只处理一个请求，新请求直接覆盖旧请求。
+    private int _pendingImageIndex = -1;
+    private string? _pendingPrimaryPath;
+    private string? _pendingSecondaryPath;
+    private bool _imagePumpRunning;
+
+    // 页面高度预测：滚动停下后再统一测量，避免滚动过程中反复改布局。
+    private DispatcherTimer? _premeasureTimer;
+    private CancellationTokenSource? _measureCts;
+    private int _premeasureFirst = -1;
+    private int _premeasureLast = -1;
+    private int _measureGeneration;
+
     // 漫画模式：惯性滚动与自动滚动（仅在运动时订阅 CompositionTarget.Rendering）。
     private double _scrollVelocity;
     private bool _scrollAnimating;
@@ -78,11 +91,13 @@ public partial class MainWindow : Window
     // 打开目录 / 切本时递增，使进行中的解码结果作废。
     private CancellationTokenSource _loadCts = new();
     private CancellationTokenSource _widthDecodeCts = new();
+    private CancellationToken _loadToken;
     private int _loadEpoch;
 
     public MainWindow()
     {
         InitializeComponent();
+        _loadToken = _loadCts.Token;
         ComicList.ItemsSource = _comicItems;
     }
 
@@ -162,6 +177,10 @@ public partial class MainWindow : Window
         _toastTimer?.Stop();
         _resizeTimer?.Stop();
         _widthDebounceTimer?.Stop();
+        _premeasureTimer?.Stop();
+        _measureCts?.Cancel();
+        _measureCts?.Dispose();
+        _measureCts = null;
         _scrollAnimating = false;
         _autoScrolling = false;
         UpdateRenderingSubscription();
@@ -565,15 +584,23 @@ public partial class MainWindow : Window
         _loadCts.Cancel();
         _loadCts.Dispose();
         _loadCts = new CancellationTokenSource();
+        _loadToken = _loadCts.Token;
 
         _widthDecodeCts.Cancel();
         _widthDecodeCts.Dispose();
         _widthDecodeCts = new CancellationTokenSource();
 
-        unchecked { _loadEpoch++; }
+        unchecked
+        {
+            _loadEpoch++;
+            _measureGeneration++;
+        }
         _scrollVelocity = 0;
         _scrollAnimating = false;
         _autoScrolling = false;
+        _pendingImageIndex = -1;
+        _pendingPrimaryPath = null;
+        _pendingSecondaryPath = null;
         UpdateRenderingSubscription();
         return _loadCts.Token;
     }
@@ -651,6 +678,12 @@ public partial class MainWindow : Window
 
     private void ClearComicState()
     {
+        _premeasureTimer?.Stop();
+        _measureCts?.Cancel();
+        _measureCts?.Dispose();
+        _measureCts = null;
+        unchecked { _measureGeneration++; }
+
         foreach (var item in _comicItems)
             ReleaseComicItem(item);
         _comicItems.Clear();
@@ -989,55 +1022,95 @@ public partial class MainWindow : Window
     }
 
     /// <summary>仅按需预测视口前后小范围内的页面真实高度，避免对超大文件夹做全量磁盘扫描。</summary>
-    private void ScheduleNearbyHeightPremeasure(int visibleFirst, int visibleLast, CancellationToken ct)
+    private void ScheduleNearbyHeightPremeasure(int visibleFirst, int visibleLast)
     {
         var count = _comicPages.Count;
         if (count == 0) return;
 
-        var start = Math.Max(0, visibleFirst - 8);
-        var end = Math.Min(count - 1, visibleLast + 16);
+        _premeasureFirst = Math.Max(0, visibleFirst - 8);
+        _premeasureLast = Math.Min(count - 1, visibleLast + 16);
+
+        // 滚动过程中只记录范围，停稳后再统一测量：边滚边改页面高度会造成滚动抖动和大量磁盘 I/O。
+        var timer = _premeasureTimer ??= CreatePremeasureTimer();
+        timer.Stop();
+        timer.Start();
+    }
+
+    private DispatcherTimer CreatePremeasureTimer()
+    {
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(220) };
+        timer.Tick += (_, _) => RunScheduledHeightPremeasure();
+        return timer;
+    }
+
+    private void RunScheduledHeightPremeasure()
+    {
+        _premeasureTimer?.Stop();
+        if (_config.Mode != ViewMode.Comic || _comicPages.Count == 0) return;
+        if (_loadToken.IsCancellationRequested) return;
 
         List<(int Index, string Path)>? toMeasure = null;
-        for (var i = start; i <= end; i++)
+        var end = Math.Min(_premeasureLast, _comicPages.Count - 1);
+        for (var i = _premeasureFirst; i <= end; i++)
         {
             var page = _comicPages[i];
-            if (!page.HeightMeasured && !page.HeightMeasuring)
-            {
-                page.HeightMeasuring = true;
-                toMeasure ??= [];
-                toMeasure.Add((i, page.Path));
-            }
+            if (page.HeightMeasured || page.HeightMeasuring) continue;
+            page.HeightMeasuring = true;
+            toMeasure ??= [];
+            toMeasure.Add((i, page.Path));
         }
 
-        if (toMeasure == null || toMeasure.Count == 0) return;
-        _ = MeasurePageHeightsBatchAsync(toMeasure, _loadEpoch, ct);
+        if (toMeasure == null) return;
+
+        _measureCts?.Cancel();
+        _measureCts?.Dispose();
+        var measureCts = _measureCts = CancellationTokenSource.CreateLinkedTokenSource(_loadToken);
+        var generation = unchecked(++_measureGeneration);
+        _ = MeasurePageHeightsBatchAsync(toMeasure, _loadEpoch, generation, measureCts.Token);
     }
 
     private async Task MeasurePageHeightsBatchAsync(
-        List<(int Index, string Path)> targets, int epoch, CancellationToken ct)
+        List<(int Index, string Path)> targets, int epoch, int generation, CancellationToken ct)
     {
-        foreach (var (idx, path) in targets)
+        try
         {
-            if (ct.IsCancellationRequested || epoch != _loadEpoch) return;
-            SizeInt size;
-            try
+            foreach (var (idx, path) in targets)
             {
-                size = await Task.Run(() => ImageLoaderService.GetPixelSize(path), ct);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
+                if (ct.IsCancellationRequested || epoch != _loadEpoch) return;
+                SizeInt size;
+                try
+                {
+                    size = await Task.Run(() => ImageLoaderService.GetPixelSize(path), ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
 
-            if (ct.IsCancellationRequested || epoch != _loadEpoch) return;
-            if (size.Width > 0 && size.Height > 0)
-            {
-                ApplyMeasuredPageHeight(idx, size.Width, size.Height, epoch);
+                if (ct.IsCancellationRequested || epoch != _loadEpoch) return;
+                if (idx < 0 || idx >= _comicPages.Count) continue;
+                if (size.Width > 0 && size.Height > 0)
+                {
+                    ApplyMeasuredPageHeight(idx, size.Width, size.Height, epoch);
+                }
+                else
+                {
+                    _comicPages[idx].HeightMeasured = true;
+                    _comicPages[idx].HeightMeasuring = false;
+                }
             }
-            else if (idx >= 0 && idx < _comicPages.Count)
+        }
+        finally
+        {
+            // 被新批次取代时不要动标记（新批次可能已经重新标记了这些页）；
+            // 否则把本批没来得及测量的页释放掉，让它们下次滚动还能再测。
+            if (generation == _measureGeneration)
             {
-                _comicPages[idx].HeightMeasured = true;
-                _comicPages[idx].HeightMeasuring = false;
+                foreach (var (idx, _) in targets)
+                {
+                    if (idx >= 0 && idx < _comicPages.Count && _comicPages[idx].HeightMeasuring)
+                        _comicPages[idx].HeightMeasuring = false;
+                }
             }
         }
     }
@@ -1070,7 +1143,13 @@ public partial class MainWindow : Window
                         _comicPages[pageIndex].HeightMeasuring = false;
                     return;
                 }
-                if (ct.IsCancellationRequested || epoch != _loadEpoch) return;
+                if (ct.IsCancellationRequested || epoch != _loadEpoch)
+                {
+                    // 中途切换/取消也要归还标记，否则这一页的高度会永远停在“测量中”。
+                    if (epoch == _loadEpoch && pageIndex >= 0 && pageIndex < _comicPages.Count)
+                        _comicPages[pageIndex].HeightMeasuring = false;
+                    return;
+                }
                 if (size.Width > 0 && size.Height > 0)
                     ApplyMeasuredPageHeight(pageIndex, size.Width, size.Height, epoch);
                 else if (pageIndex < _comicPages.Count)
@@ -1109,6 +1188,13 @@ public partial class MainWindow : Window
 
             item.Source = bmp;
             item.State = ComicLoadState.Loaded;
+
+            // 成功后释放本次解码令牌，避免每个加载过的页面都留下一个 CancellationTokenSource。
+            if (ReferenceEquals(item.LoadCts, itemCts))
+            {
+                item.LoadCts = null;
+                itemCts.Dispose();
+            }
         }
         catch (OperationCanceledException)
         {
@@ -1202,7 +1288,7 @@ public partial class MainWindow : Window
         }
 
         if (forceLoad || visibleLast >= 0)
-            ScheduleNearbyHeightPremeasure(visibleFirst, visibleLast, ct);
+            ScheduleNearbyHeightPremeasure(visibleFirst, visibleLast);
     }
 
     private void UpdateComicIndicators(int idx)

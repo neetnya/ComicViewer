@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
@@ -14,6 +15,39 @@ namespace ComicViewer.Services;
 public static class ImageLoaderService
 {
     private static readonly SemaphoreSlim DecodeGate = new(4, 4);
+
+    /// <summary>
+    /// 位图像素是 WIC 的非托管内存，GC 看不到它，只会看到几百字节的 BitmapSource 对象。
+    /// 长时间翻页时旧位图迟迟不触发回收，进程内存一路涨到换页，表现就是“看着看着变卡”。
+    /// 这里用 AddMemoryPressure 把像素体积告诉 GC，并让压力随位图一起被回收。
+    /// </summary>
+    private sealed class BitmapMemoryPressure
+    {
+        private long _bytes;
+
+        public BitmapMemoryPressure(long bytes)
+        {
+            _bytes = bytes;
+            GC.AddMemoryPressure(bytes);
+        }
+
+        ~BitmapMemoryPressure()
+        {
+            var bytes = Interlocked.Exchange(ref _bytes, 0);
+            if (bytes > 0)
+                GC.RemoveMemoryPressure(bytes);
+        }
+    }
+
+    // 值只在键（位图）存活期间存活，位图被回收后压力对象变成垃圾，终结器随即归还压力。
+    private static readonly ConditionalWeakTable<BitmapSource, BitmapMemoryPressure> PressureTable = new();
+
+    private static void TrackBitmapMemory(BitmapSource bitmap)
+    {
+        var bytes = (long)bitmap.PixelWidth * bitmap.PixelHeight * 4;
+        if (bytes <= 0) return;
+        PressureTable.AddOrUpdate(bitmap, new BitmapMemoryPressure(bytes));
+    }
 
     private static bool MayHaveExif(string path)
     {
@@ -80,6 +114,7 @@ public static class ImageLoaderService
                     var result = ApplyExifOrientation(bmp, orientation);
                     if (!result.IsFrozen)
                         result.Freeze();
+                    TrackBitmapMemory(result);
                     return result;
                 }
                 catch (OperationCanceledException)
@@ -156,6 +191,7 @@ public static class ImageLoaderService
         {
             var single = decoder.Frames[0];
             if (!single.IsFrozen) single.Freeze();
+            TrackBitmapMemory(single);
             result.Add((single, ReadGifDelayMs(single)));
             return result;
         }
@@ -224,6 +260,7 @@ public static class ImageLoaderService
                 canvasWidth, canvasHeight, 96, 96,
                 PixelFormats.Bgra32, null, canvas, canvasStride);
             composed.Freeze();
+            TrackBitmapMemory(composed);
             result.Add((composed, ReadGifDelayMs(rawFrame)));
 
             if (disposal == 2)
@@ -289,7 +326,7 @@ public static class ImageLoaderService
             var segLen = (buf[pos] << 8) | buf[pos + 1];
             if (segLen < 2 || pos + segLen > len) break;
 
-            // APP1 (0xE1) + "Exif  "
+            // APP1 (0xE1) + "Exif\0\0"
             if (marker == 0xE1 && segLen >= 16 &&
                 buf[pos + 2] == 0x45 && buf[pos + 3] == 0x78 &&
                 buf[pos + 4] == 0x69 && buf[pos + 5] == 0x66 &&
