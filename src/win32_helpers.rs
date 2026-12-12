@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use windows::core::PCWSTR;
@@ -28,10 +29,34 @@ pub fn os_to_wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// 解析十六进制颜色（支持 `#RGB`、`#RRGGBB`、`#AARRGGBB`），返回 `(r, g, b, a)`（0.0..=1.0）。
+/// 规范化为绝对路径并剥离 `\\?\` 扩展前缀（兼容 SHFileOperationW 与 explorer.exe）。
+pub fn normalize_abs_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let normalized = abs.canonicalize().unwrap_or(abs);
+    let s = normalized.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{stripped}"))
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        normalized
+    }
+}
+
+/// 解析十六进制颜色（支持 `#RGB`、`#RRGGBB`、`#AARRGGBB`），先检查 ASCII 防止非 ASCII 字节切片 Panic。
 pub fn parse_hex_color(input: &str) -> Option<(f32, f32, f32, f32)> {
     let s = input.trim();
     let hex = s.strip_prefix('#')?;
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         3 => {
             let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -78,9 +103,13 @@ pub const fn d2d_rgba(r: u8, g: u8, b: u8, a: u8) -> D2D1_COLOR_F {
     }
 }
 
-/// 将文件移入 Windows 回收站。
+/// 将文件移入 Windows 回收站（强制转为绝对路径，防止 SHFileOperationW 对相对路径执行永久删除）。
 pub fn recycle_file(path: &Path) -> bool {
-    let mut from: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let abs = normalize_abs_path(path);
+    if !abs.is_absolute() {
+        return false;
+    }
+    let mut from: Vec<u16> = abs.as_os_str().encode_wide().collect();
     from.push(0);
     from.push(0); // SHFileOperationW 要求双 NUL 结尾
 
@@ -98,13 +127,18 @@ pub fn recycle_file(path: &Path) -> bool {
     unsafe { SHFileOperationW(&mut ops) == 0 && !ops.fAnyOperationsAborted.as_bool() }
 }
 
-/// 在资源管理器中选中文件或打开目录。
+/// 在资源管理器中选中文件或打开目录（使用 raw_arg 避免 Command::arg 把引号转义为 `\"` 导致 /select 失效）。
 pub fn reveal_in_explorer(path: &Path) -> bool {
-    if path.is_file() {
-        let arg = format!("/select,\"{}\"", path.display());
-        Command::new("explorer.exe").arg(arg).spawn().is_ok()
-    } else if path.is_dir() {
-        Command::new("explorer.exe").arg(path).spawn().is_ok()
+    let abs = normalize_abs_path(path);
+    let display = abs.to_string_lossy();
+    if display.contains('"') {
+        return false;
+    }
+    if abs.is_file() {
+        let raw = format!("/select,\"{display}\"");
+        Command::new("explorer.exe").raw_arg(raw).spawn().is_ok()
+    } else if abs.is_dir() {
+        Command::new("explorer.exe").arg(&abs).spawn().is_ok()
     } else {
         false
     }
@@ -155,23 +189,32 @@ pub fn copy_bgra_image_to_clipboard(
     if width == 0 || height == 0 {
         return false;
     }
-    let row_bytes = (width as usize).saturating_mul(4);
-    let pixel_bytes = row_bytes.saturating_mul(height as usize);
+    let Some(row_bytes) = (width as usize).checked_mul(4) else {
+        return false;
+    };
+    let Some(pixel_bytes) = row_bytes.checked_mul(height as usize) else {
+        return false;
+    };
+    let Ok(image_size_u32) = u32::try_from(pixel_bytes) else {
+        return false;
+    };
     if premul_bgra.len() < pixel_bytes {
         return false;
     }
 
     let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
-    let total_size = header_size + pixel_bytes;
+    let Some(total_size) = header_size.checked_add(pixel_bytes) else {
+        return false;
+    };
 
     let header = BITMAPINFOHEADER {
         biSize: header_size as u32,
         biWidth: width as i32,
-        biHeight: height as i32, // 正高度 = bottom-up DIB
+        biHeight: height as i32,
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB.0,
-        biSizeImage: pixel_bytes as u32,
+        biSizeImage: image_size_u32,
         biXPelsPerMeter: 0,
         biYPelsPerMeter: 0,
         biClrUsed: 0,
@@ -206,7 +249,6 @@ pub fn copy_bgra_image_to_clipboard(
         for y in 0..height as usize {
             let src_row = &premul_bgra[(height as usize - 1 - y) * row_bytes..][..row_bytes];
             let dst_row = &mut dst_pixels[y * row_bytes..][..row_bytes];
-            // 还原非预乘 BGRA（DIB 透明像素在多数程序中不期待预乘）
             for x in (0..row_bytes).step_by(4) {
                 let a = src_row[x + 3];
                 if a == 255 || a == 0 {
@@ -250,7 +292,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_hex_colors() {
+    fn parse_hex_colors_and_rejects_non_ascii_safely() {
         assert_eq!(parse_hex_color("#000000"), Some((0.0, 0.0, 0.0, 1.0)));
         assert_eq!(parse_hex_color("#fff"), Some((1.0, 1.0, 1.0, 1.0)));
         let (r, g, b, a) = parse_hex_color("#80ff0080").unwrap();
@@ -259,5 +301,8 @@ mod tests {
         assert!((b - 128.0 / 255.0).abs() < 1e-4);
         assert!((a - 128.0 / 255.0).abs() < 1e-4);
         assert_eq!(parse_hex_color("invalid"), None);
+        // 6 字节 UTF-8 中文不应触发字符边界切片 Panic
+        assert_eq!(parse_hex_color("#深灰"), None);
+        assert_eq!(parse_hex_color("#灰"), None);
     }
 }

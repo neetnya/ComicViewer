@@ -2,8 +2,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    REG_VALUE_TYPE,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::UI::Shell::{SHChangeNotify, ShellExecuteW, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -49,7 +49,10 @@ fn set_reg_sz(subkey: &str, name: Option<&str>, value: &str) -> Result<(), Strin
 
     let w_val = to_wide(value);
     let bytes = unsafe {
-        std::slice::from_raw_parts(w_val.as_ptr() as *const u8, w_val.len() * std::mem::size_of::<u16>())
+        std::slice::from_raw_parts(
+            w_val.as_ptr() as *const u8,
+            w_val.len() * std::mem::size_of::<u16>(),
+        )
     };
 
     let set_status = unsafe { RegSetValueExW(hkey, name_ptr, 0, REG_SZ, Some(bytes)) };
@@ -63,6 +66,7 @@ fn set_reg_sz(subkey: &str, name: Option<&str>, value: &str) -> Result<(), Strin
     Ok(())
 }
 
+/// 读取 REG_SZ / REG_EXPAND_SZ 值（直接分配 2 字节对齐的 `Vec<u16>`，消除未对齐强转 UB）。
 fn read_reg_sz(subkey: &str, name: Option<&str>) -> Option<String> {
     let w_subkey = to_wide(subkey);
     let mut hkey = HKEY::default();
@@ -97,35 +101,39 @@ fn read_reg_sz(subkey: &str, name: Option<&str>) -> Option<String> {
             Some(&mut byte_len),
         )
     };
-    if query_len.is_err() || byte_len == 0 {
+    if query_len.is_err()
+        || byte_len == 0
+        || (val_type != REG_SZ && val_type != REG_EXPAND_SZ)
+    {
         unsafe {
             let _ = RegCloseKey(hkey);
         }
         return None;
     }
 
-    let mut buf = vec![0u8; byte_len as usize];
+    let u16_cap = (byte_len as usize).div_ceil(2);
+    let mut buf = vec![0u16; u16_cap];
+    let mut actual_bytes = (u16_cap * 2) as u32;
     let query = unsafe {
         RegQueryValueExW(
             hkey,
             name_ptr,
             None,
             Some(&mut val_type),
-            Some(buf.as_mut_ptr()),
-            Some(&mut byte_len),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut actual_bytes),
         )
     };
     unsafe {
         let _ = RegCloseKey(hkey);
     }
 
-    if query.is_err() {
+    if query.is_err() || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) {
         return None;
     }
 
-    let u16_slice = unsafe {
-        std::slice::from_raw_parts(buf.as_ptr() as *const u16, (byte_len as usize) / 2)
-    };
+    let u16_len = ((actual_bytes as usize) / 2).min(buf.len());
+    let u16_slice = &buf[..u16_len];
     let trimmed_len = u16_slice
         .iter()
         .position(|&c| c == 0)
@@ -165,7 +173,7 @@ fn delete_reg_value(subkey: &str, name: &str) {
 pub fn register() -> Result<(), String> {
     let exe_path = current_exe_path_string();
     let open_cmd = format!("\"{exe_path}\" \"%1\"");
-    let icon_val = format!("{exe_path},0");
+    let icon_val = format!("\"{exe_path}\",0");
 
     // 1. ProgId
     set_reg_sz(&format!("Software\\Classes\\{PROG_ID}"), None, APP_NAME)?;
@@ -218,6 +226,16 @@ pub fn register() -> Result<(), String> {
     Ok(())
 }
 
+/// 从命令行注册表值中提取首个可执行文件路径（支持双引号包裹或空格分隔）。
+fn extract_command_exe(cmd: &str) -> &str {
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(rest)
+    } else {
+        trimmed.split_whitespace().next().unwrap_or(trimmed)
+    }
+}
+
 /// 返回 `(是否已注册, 路径是否匹配当前 exe)`。
 pub fn get_registration_state() -> (bool, bool) {
     let Some(val) = read_reg_sz(
@@ -229,8 +247,9 @@ pub fn get_registration_state() -> (bool, bool) {
     if val.trim().is_empty() {
         return (false, false);
     }
-    let current = current_exe_path_string().to_ascii_lowercase();
-    let matches = val.to_ascii_lowercase().contains(&current);
+    let registered_exe = extract_command_exe(&val);
+    let current = current_exe_path_string();
+    let matches = registered_exe.eq_ignore_ascii_case(&current);
     (true, matches)
 }
 

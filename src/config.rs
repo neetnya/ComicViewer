@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
 
-/// 支持的图片扩展名（小写，含点）。与 WPF 版 AppConfig.ImageExtensions 保持一致。
+/// 支持的图片扩展名（小写，含点）。
 pub const IMAGE_EXTENSIONS: &[&str] = &[
     ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".ico", ".wmf", ".emf",
 ];
@@ -32,7 +32,7 @@ impl Default for ImageFitMode {
     }
 }
 
-/// 应用配置（字段名与 WPF 版 config.json 保持完全兼容）。
+/// 应用配置（PascalCase 字段与既有 config.json 保持完全兼容）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct AppConfig {
@@ -117,27 +117,61 @@ pub fn fallback_config_path() -> Option<PathBuf> {
     Some(PathBuf::from(local_app_data).join("ComicViewer").join("config.json"))
 }
 
-/// 加载配置：优先 exe 同目录，不存在则回退 LocalAppData。
-pub fn load_config() -> AppConfig {
-    let path = portable_config_path()
-        .filter(|p| p.exists())
-        .or_else(|| fallback_config_path().filter(|p| p.exists()));
-
-    let Some(path) = path else {
-        return AppConfig::default();
-    };
-
-    match fs::read_to_string(&path) {
-        Ok(json) => {
-            let mut cfg: AppConfig = serde_json::from_str(&json).unwrap_or_default();
-            cfg.sanitize();
-            cfg
-        }
-        Err(_) => AppConfig::default(),
-    }
+fn is_file_writable(path: &Path) -> bool {
+    OpenOptions::new().write(true).open(path).is_ok()
 }
 
-/// 保存配置：优先写 exe 同目录，只读时自动回退 LocalAppData。
+fn try_load_from(path: &Path) -> Option<AppConfig> {
+    let json = fs::read_to_string(path).ok()?;
+    let mut cfg: AppConfig = serde_json::from_str(&json).ok()?;
+    cfg.sanitize();
+    Some(cfg)
+}
+
+/// 加载配置：
+/// - 若便携 config.json 存在且只读、而 LocalAppData 已有用户保存的配置，则优先读 LocalAppData；
+/// - 否则优先读便携 config.json，损坏或读取失败时回退 LocalAppData。
+pub fn load_config() -> AppConfig {
+    let portable = portable_config_path().filter(|p| p.exists());
+    let fallback = fallback_config_path().filter(|p| p.exists());
+
+    if let (Some(ref p), Some(ref f)) = (&portable, &fallback) {
+        if !is_file_writable(p) {
+            if let Some(cfg) = try_load_from(f) {
+                return cfg;
+            }
+        }
+    }
+
+    if let Some(ref p) = portable {
+        if let Some(cfg) = try_load_from(p) {
+            return cfg;
+        }
+    }
+
+    if let Some(ref f) = fallback {
+        if let Some(cfg) = try_load_from(f) {
+            return cfg;
+        }
+    }
+
+    AppConfig::default()
+}
+
+/// 原子写入配置文件（先写临时文件再替换，避免异常退出截断损坏 config.json）。
+fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, content)?;
+    if fs::rename(&tmp, path).is_err() {
+        // Windows 上目标文件已存在时 rename 可能失败，回退覆写并清理临时文件
+        let res = fs::write(path, content);
+        let _ = fs::remove_file(&tmp);
+        return res;
+    }
+    Ok(())
+}
+
+/// 保存配置：优先原子写入 exe 同目录，无写权限时自动回退到 LocalAppData。
 pub fn save_config(config: &mut AppConfig) {
     config.sanitize();
     let Ok(json) = serde_json::to_string_pretty(config) else {
@@ -145,7 +179,7 @@ pub fn save_config(config: &mut AppConfig) {
     };
 
     if let Some(portable) = portable_config_path() {
-        if fs::write(&portable, &json).is_ok() {
+        if atomic_write(&portable, &json).is_ok() {
             return;
         }
     }
@@ -154,7 +188,7 @@ pub fn save_config(config: &mut AppConfig) {
         if let Some(parent) = fallback.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let _ = fs::write(&fallback, &json);
+        let _ = atomic_write(&fallback, &json);
     }
 }
 
@@ -163,8 +197,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_json_matches_wpf_pascal_case_schema() {
-        let wpf_json = r##"{
+    fn config_json_matches_pascal_case_schema() {
+        let json = r##"{
             "Mode": "Image",
             "ComicWidthRatio": 0.85,
             "StartFullscreen": false,
@@ -181,7 +215,7 @@ mod tests {
             "FitMode": "FitWidth"
         }"##;
 
-        let mut cfg: AppConfig = serde_json::from_str(wpf_json).expect("deserialize wpf json");
+        let mut cfg: AppConfig = serde_json::from_str(json).expect("deserialize json");
         cfg.sanitize();
         assert_eq!(cfg.mode, ViewMode::Image);
         assert!((cfg.comic_width_ratio - 0.85).abs() < 1e-6);
@@ -201,7 +235,7 @@ mod tests {
             preload_down_count: 100,
             comic_page_gap: -2.0,
             auto_scroll_speed: 5.0,
-            background_color: "not-a-color".to_string(),
+            background_color: "#深灰".to_string(),
             ..Default::default()
         };
         cfg.sanitize();
