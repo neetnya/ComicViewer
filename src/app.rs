@@ -2169,6 +2169,18 @@ impl App {
     // --- 渲染入口 ---
 
     fn paint(&mut self) {
+        // 防御性同步交换链尺寸与当前客户区物理像素尺寸，杜绝全屏/DPI/窗口切换出现黑边
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let cw = (rc.right - rc.left).max(0) as u32;
+        let ch = (rc.bottom - rc.top).max(0) as u32;
+        if cw > 0 && ch > 0 && self.renderer.phys_size() != (cw, ch) {
+            let _ = self.renderer.resize(cw, ch);
+            self.recompute_layout();
+        }
+
         let show_top = !self.is_fullscreen || self.topbar_visible_fs;
         let show_side = !self.is_fullscreen || self.sidebar_visible_fs;
         let show_status = !self.is_fullscreen && !self.status_text.is_empty();
@@ -3367,6 +3379,10 @@ pub unsafe extern "system" fn main_wnd_proc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+
     if msg == WM_CLOSE {
         if let Ok(mut app) = (*ptr).try_borrow_mut() {
             save_config(&mut app.config);
@@ -3383,86 +3399,95 @@ pub unsafe extern "system" fn main_wnd_proc(
         return LRESULT(0);
     }
 
-    let Ok(mut app) = (*ptr).try_borrow_mut() else {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    // 关键：绝不可在持有 RefMut<App> 时调用 DefWindowProcW！
+    // 否则 WM_WINDOWPOSCHANGED / WM_SYSCOMMAND / WM_NCLBUTTONDOWN 经 DefWindowProcW
+    // 同步重入 WM_SIZE / WM_PAINT / WM_CLOSE 时 try_borrow_mut() 会失败，导致缩放/全屏丢 WM_SIZE。
+    let handled: Option<LRESULT> = {
+        let Ok(mut app) = (*ptr).try_borrow_mut() else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
+
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                app.paint();
+                let _ = EndPaint(hwnd, &ps);
+                Some(LRESULT(0))
+            }
+            WM_SIZE => {
+                let w = (lparam.0 & 0xFFFF) as u32;
+                let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+                app.on_resize(w, h);
+                Some(LRESULT(0))
+            }
+            WM_DPICHANGED => {
+                let new_dpi = (wparam.0 & 0xFFFF) as f32;
+                app.renderer.set_dpi(new_dpi);
+                let suggested = lparam.0 as *const RECT;
+                if !suggested.is_null() {
+                    app.push_deferred(DeferredAction::ApplyDpiRect(*suggested));
+                }
+                Some(LRESULT(0))
+            }
+            WM_APP_WORKER_READY => {
+                app.process_worker_results();
+                Some(LRESULT(0))
+            }
+            WM_TIMER => {
+                app.on_timer(wparam.0);
+                Some(LRESULT(0))
+            }
+            WM_MOUSEMOVE => {
+                app.on_mouse_move(lparam);
+                Some(LRESULT(0))
+            }
+            WM_MOUSELEAVE => {
+                app.on_mouse_leave();
+                Some(LRESULT(0))
+            }
+            WM_CAPTURECHANGED => {
+                app.on_capture_changed();
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDOWN => {
+                app.on_lbutton_down(lparam, false);
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONDBLCLK => {
+                app.on_lbutton_down(lparam, true);
+                Some(LRESULT(0))
+            }
+            WM_LBUTTONUP => {
+                app.on_lbutton_up();
+                Some(LRESULT(0))
+            }
+            WM_RBUTTONDOWN => {
+                app.on_rbutton_down(lparam);
+                Some(LRESULT(0))
+            }
+            WM_MOUSEWHEEL => {
+                app.on_mouse_wheel(wparam, lparam);
+                Some(LRESULT(0))
+            }
+            WM_KEYDOWN => {
+                app.on_key_down((wparam.0 & 0xFFFF) as u16);
+                Some(LRESULT(0))
+            }
+            WM_CHAR => {
+                app.on_char(wparam.0 as u32);
+                Some(LRESULT(0))
+            }
+            WM_DROPFILES => {
+                app.on_drop_files(HDROP(wparam.0 as *mut c_void));
+                Some(LRESULT(0))
+            }
+            _ => None,
+        }
     };
 
-    match msg {
-        WM_ERASEBKGND => LRESULT(1),
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let _ = BeginPaint(hwnd, &mut ps);
-            app.paint();
-            let _ = EndPaint(hwnd, &ps);
-            LRESULT(0)
-        }
-        WM_SIZE => {
-            let w = (lparam.0 & 0xFFFF) as u32;
-            let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
-            app.on_resize(w, h);
-            LRESULT(0)
-        }
-        WM_DPICHANGED => {
-            let new_dpi = (wparam.0 & 0xFFFF) as f32;
-            app.renderer.set_dpi(new_dpi);
-            let suggested = lparam.0 as *const RECT;
-            if !suggested.is_null() {
-                app.push_deferred(DeferredAction::ApplyDpiRect(*suggested));
-            }
-            LRESULT(0)
-        }
-        WM_APP_WORKER_READY => {
-            app.process_worker_results();
-            LRESULT(0)
-        }
-        WM_TIMER => {
-            app.on_timer(wparam.0);
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            app.on_mouse_move(lparam);
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            app.on_mouse_leave();
-            LRESULT(0)
-        }
-        WM_CAPTURECHANGED => {
-            app.on_capture_changed();
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN => {
-            app.on_lbutton_down(lparam, false);
-            LRESULT(0)
-        }
-        WM_LBUTTONDBLCLK => {
-            app.on_lbutton_down(lparam, true);
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            app.on_lbutton_up();
-            LRESULT(0)
-        }
-        WM_RBUTTONDOWN => {
-            app.on_rbutton_down(lparam);
-            LRESULT(0)
-        }
-        WM_MOUSEWHEEL => {
-            app.on_mouse_wheel(wparam, lparam);
-            LRESULT(0)
-        }
-        WM_KEYDOWN => {
-            app.on_key_down((wparam.0 & 0xFFFF) as u16);
-            LRESULT(0)
-        }
-        WM_CHAR => {
-            app.on_char(wparam.0 as u32);
-            LRESULT(0)
-        }
-        WM_DROPFILES => {
-            app.on_drop_files(HDROP(wparam.0 as *mut c_void));
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    match handled {
+        Some(res) => res,
+        None => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }

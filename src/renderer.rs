@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use windows::core::{w, Interface};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, FALSE, HMODULE, HWND, S_OK};
+use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, FALSE, HMODULE, HWND, RECT, S_OK};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_COMPOSITE_MODE_SOURCE_OVER,
     D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
@@ -42,6 +42,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::cache::ByteLruCache;
 use crate::config::ViewMode;
@@ -563,6 +564,10 @@ impl D2dRenderer {
         self.dpi / 96.0
     }
 
+    pub fn phys_size(&self) -> (u32, u32) {
+        (self.phys_w, self.phys_h)
+    }
+
     pub fn set_dpi(&mut self, dpi: f32) {
         self.dpi = dpi.max(96.0);
         if let Some(ref g) = self.gpu {
@@ -586,6 +591,7 @@ impl D2dRenderer {
         };
         unsafe {
             g.d2d_ctx.SetTarget(None);
+            g.d3d_context.ClearState();
             g.d3d_context.Flush();
             if let Err(e) = g.swap_chain.ResizeBuffers(
                 0,
@@ -673,16 +679,28 @@ impl D2dRenderer {
         unsafe { g.swap_chain.Present(0, DXGI_PRESENT_TEST) == S_OK }
     }
 
-    /// 正确执行设备丢失恢复：先彻底释放旧 FLIP_DISCARD 交换链与全部显存纹理，再重建设备。
+    /// 正确执行设备丢失恢复：先彻底释放旧 FLIP_DISCARD 交换链与全部显存纹理，再按最新客户区尺寸重建设备。
     pub fn recreate_if_lost(&mut self) -> windows::core::Result<()> {
         self.gpu_textures.clear();
         self.gif_textures.clear();
         if let Some(old) = self.gpu.take() {
             unsafe {
                 old.d2d_ctx.SetTarget(None);
+                old.d3d_context.ClearState();
                 old.d3d_context.Flush();
             }
             drop(old);
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            if GetClientRect(self.hwnd, &mut rc).is_ok() {
+                let cw = (rc.right - rc.left).max(0) as u32;
+                let ch = (rc.bottom - rc.top).max(0) as u32;
+                if cw > 0 && ch > 0 {
+                    self.phys_w = cw;
+                    self.phys_h = ch;
+                }
+            }
         }
         self.init_gpu_state()
     }

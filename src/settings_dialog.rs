@@ -341,6 +341,17 @@ impl SettingsGfx {
             }
             drop(old);
         }
+        let mut rc = RECT::default();
+        unsafe {
+            if GetClientRect(self.hwnd, &mut rc).is_ok() {
+                let cw = (rc.right - rc.left).max(0) as u32;
+                let ch = (rc.bottom - rc.top).max(0) as u32;
+                if cw > 0 && ch > 0 {
+                    self.phys_w = cw;
+                    self.phys_h = ch;
+                }
+            }
+        }
         let _ = self.init_gpu(None);
     }
 
@@ -408,6 +419,10 @@ impl SettingsGfx {
                 self.phys_h = 0;
             }
         }
+    }
+
+    fn phys_size(&self) -> (u32, u32) {
+        (self.phys_w, self.phys_h)
     }
 
     fn dpi_scale(&self) -> f32 {
@@ -840,6 +855,16 @@ impl SettingsState {
     }
 
     fn paint(&mut self) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let cw = (rc.right - rc.left).max(0) as u32;
+        let ch = (rc.bottom - rc.top).max(0) as u32;
+        if cw > 0 && ch > 0 && self.gfx.phys_size() != (cw, ch) {
+            self.gfx.resize(cw, ch);
+        }
+
         self.rebuild_hits();
         let (w, h) = self.gfx.dip_size();
         let body_h = (h - FOOTER_H).max(100.0);
@@ -1843,12 +1868,17 @@ unsafe extern "system" fn settings_wnd_proc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+
     if msg == WM_NCDESTROY {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
     let mut deferred = DeferredDlgAction::None;
+    let mut unhandled = false;
     let owner_hwnd;
 
     {
@@ -1858,7 +1888,6 @@ unsafe extern "system" fn settings_wnd_proc(
         owner_hwnd = st.owner;
 
         match msg {
-            WM_ERASEBKGND => return LRESULT(1),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut ps);
@@ -2009,8 +2038,14 @@ unsafe extern "system" fn settings_wnd_proc(
                 st.closed = true;
                 return LRESULT(0);
             }
-            _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+            _ => {
+                unhandled = true;
+            }
         }
+    }
+
+    if unhandled {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
     // 在释放 RefMut<SettingsState> 后执行可能触发重入的 Win32 模态/销毁调用
