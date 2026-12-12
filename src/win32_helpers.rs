@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HINSTANCE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
 use windows::Win32::System::DataExchange::{
@@ -13,11 +13,53 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{CF_DIB, CF_UNICODETEXT};
+use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Shell::{
     SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
     SHFILEOPSTRUCTW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    LoadImageW, MessageBoxW, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, MESSAGEBOX_RESULT,
+    MESSAGEBOX_STYLE, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+};
+
+/// PE 内嵌主图标组资源 ID（与 `build.rs` 的 `IDI_APP_ICON` 对应）。
+pub const IDI_APP_ICON: usize = 1;
+
+/// 按当前 DPI 从可执行文件内嵌资源加载大/小应用图标（任务栏、Alt+Tab 与窗口标题栏）。
+pub fn load_app_icons(hinst: HINSTANCE, dpi: u32) -> (HICON, HICON) {
+    let dpi = dpi.max(96);
+    unsafe {
+        let cx_big = GetSystemMetricsForDpi(SM_CXICON, dpi).max(32);
+        let cy_big = GetSystemMetricsForDpi(SM_CYICON, dpi).max(32);
+        let cx_sm = GetSystemMetricsForDpi(SM_CXSMICON, dpi).max(16);
+        let cy_sm = GetSystemMetricsForDpi(SM_CYSMICON, dpi).max(16);
+
+        let big = LoadImageW(
+            hinst,
+            PCWSTR(IDI_APP_ICON as *const u16),
+            IMAGE_ICON,
+            cx_big,
+            cy_big,
+            LR_DEFAULTCOLOR | LR_SHARED,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or_default();
+
+        let small = LoadImageW(
+            hinst,
+            PCWSTR(IDI_APP_ICON as *const u16),
+            IMAGE_ICON,
+            cx_sm,
+            cy_sm,
+            LR_DEFAULTCOLOR | LR_SHARED,
+        )
+        .map(|h| HICON(h.0))
+        .unwrap_or(big);
+
+        (big, small)
+    }
+}
 
 /// 将 Rust 字符串转换为以 NUL 结尾的 UTF-16 缓冲区。
 pub fn to_wide(s: &str) -> Vec<u16> {

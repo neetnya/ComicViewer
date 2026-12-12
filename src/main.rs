@@ -28,14 +28,14 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DispatchMessageW, GetClientRect, GetMessageW, GetWindowLongPtrW, IsIconic,
-    LoadCursorW, PeekMessageW, RegisterClassW, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    LoadCursorW, PeekMessageW, RegisterClassExW, SetWindowLongPtrW, ShowWindow, TranslateMessage,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HMENU, IDC_ARROW,
-    MB_ICONERROR, MB_OK, MSG, PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WM_QUIT, WNDCLASSW,
+    MB_ICONERROR, MB_OK, MSG, PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WM_QUIT, WNDCLASSEXW,
     WS_OVERLAPPEDWINDOW,
 };
 
 use crate::app::{main_wnd_proc, App};
-use crate::win32_helpers::show_message_box;
+use crate::win32_helpers::{load_app_icons, show_message_box};
 
 fn main() {
     unsafe {
@@ -53,18 +53,24 @@ fn main() {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         let class_name = w!("ComicViewerRustMainWindow");
 
-        let wc = WNDCLASSW {
+        // 按系统 DPI 加载内嵌全分辨率图标（任务栏大图标 + 标题栏小图标）
+        let sys_dpi = GetDpiForSystem().max(96);
+        let (icon_big, icon_sm) = load_app_icons(hinst, sys_dpi);
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(main_wnd_proc),
             hInstance: hinst,
+            hIcon: icon_big,
+            hIconSm: icon_sm,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: class_name,
             ..Default::default()
         };
-        let _ = RegisterClassW(&wc);
+        let _ = RegisterClassExW(&wc);
 
         // 按系统 DPI 缩放初始窗口大小（1280×820 DIP），且隐藏创建消除白屏闪烁
-        let sys_dpi = GetDpiForSystem().max(96);
         let scale = sys_dpi as f32 / 96.0;
         let mut adj = RECT {
             left: 0,

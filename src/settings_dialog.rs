@@ -51,19 +51,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, LoadCursorW, PostQuitMessage, RegisterClassW,
+    GetWindowLongPtrW, GetWindowRect, LoadCursorW, PostQuitMessage, RegisterClassExW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, GWLP_USERDATA, HMENU, IDC_ARROW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG,
     SWP_NOOWNERZORDER, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WM_CAPTURECHANGED, WM_CHAR,
     WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_QUIT, WM_SIZE,
-    WNDCLASSW, WS_CAPTION, WS_POPUP, WS_SYSMENU,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_QUIT, WM_SIZE, WNDCLASSEXW,
+    WS_CAPTION, WS_POPUP, WS_SYSMENU,
 };
 
 use crate::config::{AppConfig, ImageFitMode};
 use crate::file_assoc;
 use crate::renderer::{mat_identity, RectF};
-use crate::win32_helpers::{d2d_color_from_hex, d2d_rgba, show_message_box};
+use crate::win32_helpers::{d2d_color_from_hex, d2d_rgba, load_app_icons, show_message_box};
 
 const DLG_DIP_W: f32 = 556.0;
 const DLG_DIP_H: f32 = 670.0;
@@ -1693,17 +1693,21 @@ pub fn show_settings_dialog(
     let class_name = w!("ComicViewerRustD2dSettingsWnd");
     unsafe {
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        let wc = WNDCLASSW {
+        let dpi_u32 = GetDpiForWindow(owner).max(96);
+        let (icon_big, icon_sm) = load_app_icons(hinst, dpi_u32);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(settings_wnd_proc),
             hInstance: hinst,
+            hIcon: icon_big,
+            hIconSm: icon_sm,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: class_name,
             ..Default::default()
         };
-        let _ = RegisterClassW(&wc);
+        let _ = RegisterClassExW(&wc);
 
-        let dpi_u32 = GetDpiForWindow(owner).max(96);
         let scale = dpi_u32 as f32 / 96.0;
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
         let mut adj = RECT {
