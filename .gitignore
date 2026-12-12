@@ -1,0 +1,7 @@
+/target/
+/config.json
+*.pdb
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,68 @@
+[package]
+name = "comic_viewer_rust"
+version = "0.1.0"
+edition = "2021"
+description = "Native Win32 + Direct2D/Direct3D 11 high-performance local comic and image viewer"
+
+[[bin]]
+name = "ComicViewer"
+path = "src/main.rs"
+
+[dependencies]
+# JSON 配置序列化（与 WPF 版 config.json 保持完全字段兼容）
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# 轻量纯 Rust SIMD 解码器（无 C/C++ 工具链依赖，大幅减小 target 体积）
+zune-jpeg = "0.4"
+png = "0.17"
+gif = "0.13"
+image-webp = "0.2"
+
+# Windows 原生 Win32 + Direct3D 11 + Direct2D 1.1 + DirectWrite + WIC（严格按需启用最小特性集）
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Foundation_Numerics",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+# --- 体积与速度优化配置（显著压低 target/ 占用） ---
+[profile.dev]
+# 仅保留行号表用于报错回溯，Windows 下 .pdb 体积比默认 debug = 2 小很多
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# 第三方依赖不生成调试符号（砍掉 60%+ target 体积），且开启 O2 让 Debug 下图片解码也飞快
+debug = false
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
