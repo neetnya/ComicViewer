@@ -1,14 +1,26 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::hash::Hash;
 
-/// 确定性字节预算 LRU 缓存（无 GC 延迟，超出字节预算的瞬间立刻按最近最少使用淘汰并释放资源）。
-/// 同时用于 CPU 解码图像缓存与 GPU Direct2D 位图显存缓存。
+struct Node<K, V> {
+    key: K,
+    value: V,
+    bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// 确定性字节预算侵入式双向链表 LRU 缓存：
+/// - `get` 单次 HashMap 查表、零键克隆、O(1) 提升到 MRU 表头；
+/// - `insert` / `remove` / 淘汰全 O(1)，无定时压缩停顿；
+/// - 超出字节预算的瞬间立刻 drop 释放内存或 GPU 纹理。
 pub struct ByteLruCache<K, V> {
     max_bytes: usize,
     current_bytes: usize,
-    entries: HashMap<K, (V, usize, u64)>,
-    order: VecDeque<(K, u64)>,
-    tick: u64,
+    map: HashMap<K, usize>,
+    nodes: Vec<Option<Node<K, V>>>,
+    free_list: Vec<usize>,
+    head: Option<usize>, // MRU（最近使用）
+    tail: Option<usize>, // LRU（最久未使用）
 }
 
 impl<K: Eq + Hash + Clone, V> ByteLruCache<K, V> {
@@ -16,69 +28,110 @@ impl<K: Eq + Hash + Clone, V> ByteLruCache<K, V> {
         Self {
             max_bytes,
             current_bytes: 0,
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            tick: 0,
+            map: HashMap::new(),
+            nodes: Vec::new(),
+            free_list: Vec::new(),
+            head: None,
+            tail: None,
         }
     }
 
     pub fn contains_key(&self, key: &K) -> bool {
-        self.entries.contains_key(key)
+        self.map.contains_key(key)
     }
 
     /// 只读查询（不修改 LRU 访问顺序），便于渲染阶段在不可变借用下查询元数据。
     pub fn peek(&self, key: &K) -> Option<&V> {
-        self.entries.get(key).map(|(v, _, _)| v)
+        let idx = *self.map.get(key)?;
+        self.nodes.get(idx)?.as_ref().map(|n| &n.value)
     }
 
+    /// O(1) 查询并将条目移动到 MRU 表头，零键克隆。
     pub fn get(&mut self, key: &K) -> Option<&V> {
-        if !self.entries.contains_key(key) {
-            return None;
-        }
-        self.tick = self.tick.wrapping_add(1);
-        let t = self.tick;
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.2 = t;
-        }
-        self.order.push_back((key.clone(), t));
-        self.compact_order_if_needed();
-        self.entries.get(key).map(|e| &e.0)
+        let idx = *self.map.get(key)?;
+        self.move_to_front(idx);
+        self.nodes.get(idx)?.as_ref().map(|n| &n.value)
     }
 
     pub fn insert(&mut self, key: K, value: V, bytes: usize) {
-        if let Some((_, old_bytes, _)) = self.entries.remove(&key) {
-            self.current_bytes = self.current_bytes.saturating_sub(old_bytes);
+        if let Some(&existing_idx) = self.map.get(&key) {
+            self.unlink(existing_idx);
+            if let Some(node) = self.nodes[existing_idx].as_mut() {
+                self.current_bytes = self.current_bytes.saturating_sub(node.bytes);
+                node.value = value;
+                node.bytes = bytes;
+            }
+            // 先按新大小腾出预算再重新链接到表头
+            while self.current_bytes.saturating_add(bytes) > self.max_bytes && self.tail.is_some() {
+                if !self.evict_lru() {
+                    break;
+                }
+            }
+            self.current_bytes = self.current_bytes.saturating_add(bytes);
+            self.push_front(existing_idx);
+            return;
         }
 
-        // 先淘汰至预算内（允许单张超大图临时放行，避免缓存完全失效）
-        while self.current_bytes.saturating_add(bytes) > self.max_bytes && !self.entries.is_empty()
-        {
-            if !self.evict_one() {
+        while self.current_bytes.saturating_add(bytes) > self.max_bytes && !self.map.is_empty() {
+            if !self.evict_lru() {
                 break;
             }
         }
 
-        self.tick = self.tick.wrapping_add(1);
-        let t = self.tick;
+        let idx = if let Some(free_idx) = self.free_list.pop() {
+            self.nodes[free_idx] = Some(Node {
+                key: key.clone(),
+                value,
+                bytes,
+                prev: None,
+                next: None,
+            });
+            free_idx
+        } else {
+            let new_idx = self.nodes.len();
+            self.nodes.push(Some(Node {
+                key: key.clone(),
+                value,
+                bytes,
+                prev: None,
+                next: None,
+            }));
+            new_idx
+        };
+
+        self.map.insert(key, idx);
         self.current_bytes = self.current_bytes.saturating_add(bytes);
-        self.entries.insert(key.clone(), (value, bytes, t));
-        self.order.push_back((key, t));
-        self.compact_order_if_needed();
+        self.push_front(idx);
     }
 
-    #[allow(dead_code)]
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        if let Some((val, bytes, _)) = self.entries.remove(key) {
-            self.current_bytes = self.current_bytes.saturating_sub(bytes);
-            Some(val)
-        } else {
-            None
+        let idx = self.map.remove(key)?;
+        self.unlink(idx);
+        let node = self.nodes[idx].take()?;
+        self.current_bytes = self.current_bytes.saturating_sub(node.bytes);
+        self.free_list.push(idx);
+        Some(node.value)
+    }
+
+    /// 移除所有满足条件的条目（例如删除图片后清理该路径对应的全部多分辨率缓存）。
+    pub fn remove_matching(&mut self, mut pred: impl FnMut(&K) -> bool) {
+        let keys: Vec<K> = self
+            .map
+            .keys()
+            .filter(|k| pred(k))
+            .cloned()
+            .collect();
+        for k in keys {
+            let _ = self.remove(&k);
         }
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
+        self.map.clear();
+        self.nodes.clear();
+        self.free_list.clear();
+        self.head = None;
+        self.tail = None;
         self.current_bytes = 0;
     }
 
@@ -87,32 +140,70 @@ impl<K: Eq + Hash + Clone, V> ByteLruCache<K, V> {
         self.current_bytes
     }
 
-    fn evict_one(&mut self) -> bool {
-        while let Some((k, stamp)) = self.order.pop_front() {
-            let is_live = self
-                .entries
-                .get(&k)
-                .map(|(_, _, s)| *s == stamp)
-                .unwrap_or(false);
-            if is_live {
-                if let Some((_, bytes, _)) = self.entries.remove(&k) {
-                    self.current_bytes = self.current_bytes.saturating_sub(bytes);
-                }
-                return true;
-            }
+    fn evict_lru(&mut self) -> bool {
+        let Some(lru_idx) = self.tail else {
+            return false;
+        };
+        self.unlink(lru_idx);
+        if let Some(node) = self.nodes[lru_idx].take() {
+            self.map.remove(&node.key);
+            self.current_bytes = self.current_bytes.saturating_sub(node.bytes);
+            self.free_list.push(lru_idx);
+            true
+        } else {
+            false
         }
-        false
     }
 
-    fn compact_order_if_needed(&mut self) {
-        if self.order.len() > self.entries.len().saturating_mul(4).max(128) {
-            let mut live: Vec<(K, u64)> = self
-                .entries
-                .iter()
-                .map(|(k, (_, _, s))| (k.clone(), *s))
-                .collect();
-            live.sort_by_key(|(_, s)| *s);
-            self.order = VecDeque::from(live);
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(h) = old_head {
+            if let Some(head_node) = self.nodes[h].as_mut() {
+                head_node.prev = Some(idx);
+            }
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = match self.nodes[idx].as_ref() {
+            Some(n) => (n.prev, n.next),
+            None => return,
+        };
+
+        if let Some(p) = prev {
+            if let Some(pn) = self.nodes[p].as_mut() {
+                pn.next = next;
+            }
+        } else if self.head == Some(idx) {
+            self.head = next;
+        }
+
+        if let Some(n) = next {
+            if let Some(nn) = self.nodes[n].as_mut() {
+                nn.prev = prev;
+            }
+        } else if self.tail == Some(idx) {
+            self.tail = prev;
+        }
+
+        if let Some(node) = self.nodes[idx].as_mut() {
+            node.prev = None;
+            node.next = None;
         }
     }
 }
@@ -139,9 +230,14 @@ mod tests {
         assert!(cache.contains_key(&"c"));
         assert_eq!(cache.current_bytes(), 80);
 
-        assert!(cache.remove(&"a").is_some());
-        assert_eq!(cache.current_bytes(), 40);
-        cache.clear();
+        // 原地更新 "a" 为 70 字节 -> 应淘汰 "c"
+        cache.insert("a", vec![9u8; 70], 70);
+        assert!(cache.contains_key(&"a"));
+        assert!(!cache.contains_key(&"c"));
+        assert_eq!(cache.current_bytes(), 70);
+
+        cache.remove_matching(|k| *k == "a");
         assert_eq!(cache.current_bytes(), 0);
+        assert!(!cache.contains_key(&"a"));
     }
 }
