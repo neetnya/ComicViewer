@@ -10,10 +10,11 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::decoder::{decode_image, DecodedImage};
-use crate::header_probe::probe_image_size;
+use crate::gif_player::StreamingGif;
+use crate::header_probe::{clear_thread_wic_factory, probe_image_size};
 use crate::navigation;
 
-/// 后台任务完成后向主窗口投递的自定义消息（零轮询、即时唤醒消息循环）。
+/// 后台任务完成后向主窗口投递的自定义消息（合并唤醒，防止消息队列溢出）。
 pub const WM_APP_WORKER_READY: u32 = WM_APP + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -29,6 +30,12 @@ pub enum WorkerJob {
         page_index: usize,
         path: PathBuf,
         max_width: u32,
+        for_image_mode: bool,
+    },
+    OpenGif {
+        epoch: u64,
+        page_index: usize,
+        path: PathBuf,
         for_image_mode: bool,
     },
     MeasureHeader {
@@ -47,11 +54,11 @@ pub enum WorkerJob {
     },
     ListFolderImages {
         epoch: u64,
+        probe_epoch: Option<u64>,
         folder: PathBuf,
         start_file: Option<PathBuf>,
         update_sidebar: bool,
         select_in_sidebar: bool,
-        ignore_if_empty: bool,
     },
     FindSiblingFolder {
         epoch: u64,
@@ -59,8 +66,36 @@ pub enum WorkerJob {
         next: bool,
     },
     CopyFullImage {
+        copy_seq: u64,
         path: PathBuf,
     },
+}
+
+impl WorkerJob {
+    fn is_lifo(&self) -> bool {
+        matches!(self, Self::DecodeImage { .. } | Self::OpenGif { .. })
+    }
+
+    fn is_stale(&self, cur_load: u64, cur_sidebar: u64, cur_probe: u64) -> bool {
+        match self {
+            Self::DecodeImage { epoch, .. }
+            | Self::OpenGif { epoch, .. }
+            | Self::MeasureHeader { epoch, .. }
+            | Self::FindSiblingFolder { epoch, .. } => *epoch != cur_load,
+            Self::ListFolderImages {
+                epoch, probe_epoch, ..
+            } => {
+                if let Some(pe) = probe_epoch {
+                    *pe != cur_probe
+                } else {
+                    *epoch != cur_load
+                }
+            }
+            Self::ListSidebar { sidebar_epoch, .. }
+            | Self::CountSidebarBatch { sidebar_epoch, .. } => *sidebar_epoch != cur_sidebar,
+            Self::CopyFullImage { .. } => false,
+        }
+    }
 }
 
 pub enum WorkerResult {
@@ -71,6 +106,13 @@ pub enum WorkerResult {
         max_width: u32,
         for_image_mode: bool,
         image: Option<Arc<DecodedImage>>,
+    },
+    GifOpened {
+        epoch: u64,
+        page_index: usize,
+        path: PathBuf,
+        for_image_mode: bool,
+        gif: Option<StreamingGif>,
     },
     HeaderMeasured {
         epoch: u64,
@@ -89,12 +131,12 @@ pub enum WorkerResult {
     },
     FolderImagesListed {
         epoch: u64,
+        probe_epoch: Option<u64>,
         folder: PathBuf,
         images: Vec<PathBuf>,
         start_file: Option<PathBuf>,
         update_sidebar: bool,
         select_in_sidebar: bool,
-        ignore_if_empty: bool,
     },
     SiblingFolderFound {
         epoch: u64,
@@ -102,6 +144,7 @@ pub enum WorkerResult {
         target: Option<PathBuf>,
     },
     FullImageForClipboard {
+        copy_seq: u64,
         image: Option<DecodedImage>,
     },
 }
@@ -128,25 +171,39 @@ impl PartialOrd for QueuedJob {
 
 impl Ord for QueuedJob {
     fn cmp(&self, other: &Self) -> Ordering {
-        // 高优先级先出；同优先级先进先出（小 seq 优先）
-        self.priority
-            .cmp(&other.priority)
-            .then_with(|| other.seq.cmp(&self.seq))
+        // 高优先级先出；同优先级下图像解码用 LIFO（最新滚动到达的可见页优先），其余用 FIFO
+        self.priority.cmp(&other.priority).then_with(|| {
+            if self.job.is_lifo() && other.job.is_lifo() {
+                self.seq.cmp(&other.seq)
+            } else {
+                other.seq.cmp(&self.seq)
+            }
+        })
     }
 }
 
+struct QueueState {
+    heap: BinaryHeap<QueuedJob>,
+    shutdown: bool,
+}
+
 struct SharedState {
-    queue: Mutex<BinaryHeap<QueuedJob>>,
+    queue: Mutex<QueueState>,
     cv: Condvar,
     results: Mutex<VecDeque<WorkerResult>>,
-    shutdown: AtomicBool,
+    wakeup_posted: AtomicBool,
     load_epoch: AtomicU64,
     sidebar_epoch: AtomicU64,
+    probe_epoch: AtomicU64,
     seq: AtomicU64,
     hwnd_raw: isize,
 }
 
-/// 优先级后台线程池：高优先级解码当前可见页，普通优先级预加载，低优先级探测尺寸与统计侧栏张数。
+/// 优先级后台线程池：
+/// - `shutdown` 位于队列 Mutex 内，彻底消除 Condvar 丢失唤醒死锁；
+/// - 切目录时主动 `retain` 裁剪过期任务；
+/// - `PostMessageW` 合并唤醒，防 10,000 消息上限；
+/// - `CountSidebarBatch` 遇到高优先级任务主动礼让，不饿死翻页解码。
 pub struct WorkerPool {
     shared: Arc<SharedState>,
     threads: Vec<JoinHandle<()>>,
@@ -160,12 +217,16 @@ impl WorkerPool {
         let worker_count = (cores / 2).clamp(2, 6);
 
         let shared = Arc::new(SharedState {
-            queue: Mutex::new(BinaryHeap::new()),
+            queue: Mutex::new(QueueState {
+                heap: BinaryHeap::new(),
+                shutdown: false,
+            }),
             cv: Condvar::new(),
             results: Mutex::new(VecDeque::new()),
-            shutdown: AtomicBool::new(false),
+            wakeup_posted: AtomicBool::new(false),
             load_epoch: AtomicU64::new(1),
             sidebar_epoch: AtomicU64::new(1),
+            probe_epoch: AtomicU64::new(1),
             seq: AtomicU64::new(1),
             hwnd_raw: hwnd.0 as isize,
         });
@@ -181,36 +242,68 @@ impl WorkerPool {
 
     pub fn set_load_epoch(&self, epoch: u64) {
         self.shared.load_epoch.store(epoch, AtomicOrdering::Release);
+        self.prune_stale_jobs();
     }
 
     pub fn set_sidebar_epoch(&self, epoch: u64) {
         self.shared
             .sidebar_epoch
             .store(epoch, AtomicOrdering::Release);
+        self.prune_stale_jobs();
+    }
+
+    pub fn set_probe_epoch(&self, epoch: u64) {
+        self.shared
+            .probe_epoch
+            .store(epoch, AtomicOrdering::Release);
+        self.prune_stale_jobs();
+    }
+
+    fn prune_stale_jobs(&self) {
+        let cur_load = self.shared.load_epoch.load(AtomicOrdering::Acquire);
+        let cur_sidebar = self.shared.sidebar_epoch.load(AtomicOrdering::Acquire);
+        let cur_probe = self.shared.probe_epoch.load(AtomicOrdering::Acquire);
+        if let Ok(mut q) = self.shared.queue.lock() {
+            q.heap
+                .retain(|item| !item.job.is_stale(cur_load, cur_sidebar, cur_probe));
+        }
     }
 
     pub fn submit(&self, priority: Priority, job: WorkerJob) {
         let seq = self.shared.seq.fetch_add(1, AtomicOrdering::Relaxed);
-        if let Ok(mut q) = self.shared.queue.lock() {
-            q.push(QueuedJob { priority, seq, job });
-            self.shared.cv.notify_one();
+        {
+            let Ok(mut q) = self.shared.queue.lock() else {
+                return;
+            };
+            if q.shutdown {
+                return;
+            }
+            q.heap.push(QueuedJob { priority, seq, job });
         }
+        // 释放锁后再唤醒，消除立即争锁抖动
+        self.shared.cv.notify_one();
     }
 
-    pub fn drain_results(&self) -> Vec<WorkerResult> {
-        let mut out = Vec::new();
+    pub fn drain_results(&self) -> VecDeque<WorkerResult> {
+        self.shared
+            .wakeup_posted
+            .store(false, AtomicOrdering::Release);
         if let Ok(mut r) = self.shared.results.lock() {
-            while let Some(item) = r.pop_front() {
-                out.push(item);
-            }
+            std::mem::take(&mut *r)
+        } else {
+            VecDeque::new()
         }
-        out
     }
 }
 
 impl Drop for WorkerPool {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, AtomicOrdering::SeqCst);
+        {
+            if let Ok(mut q) = self.shared.queue.lock() {
+                q.shutdown = true;
+                q.heap.clear();
+            }
+        }
         self.shared.cv.notify_all();
         for handle in self.threads.drain(..) {
             let _ = handle.join();
@@ -218,37 +311,71 @@ impl Drop for WorkerPool {
     }
 }
 
-fn worker_loop(shared: Arc<SharedState>) {
-    // 每个工作线程初始化一次 COM MTA，供 WIC 兜底解码与尺寸探测使用
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+fn push_result(shared: &SharedState, result: WorkerResult) {
+    let is_shutdown = shared.queue.lock().map(|q| q.shutdown).unwrap_or(true);
+    if is_shutdown {
+        return;
     }
+    if let Ok(mut r) = shared.results.lock() {
+        r.push_back(result);
+    }
+    // 合并 PostMessageW 唤醒：仅当未有待消费通知时发一次，避免消息队列 10,000 配额溢出
+    if !shared
+        .wakeup_posted
+        .swap(true, AtomicOrdering::AcqRel)
+    {
+        unsafe {
+            let hwnd = HWND(shared.hwnd_raw as *mut std::ffi::c_void);
+            let _ = PostMessageW(hwnd, WM_APP_WORKER_READY, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
-    loop {
+fn has_pending_high_job(shared: &SharedState) -> bool {
+    shared
+        .queue
+        .lock()
+        .map(|q| {
+            q.shutdown
+                || q.heap
+                    .peek()
+                    .map(|top| top.priority == Priority::High)
+                    .unwrap_or(false)
+        })
+        .unwrap_or(true)
+}
+
+fn worker_loop(shared: Arc<SharedState>) {
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+
+    'outer: loop {
         let job = {
             let mut q = match shared.queue.lock() {
                 Ok(g) => g,
-                Err(_) => break,
+                Err(_) => break 'outer,
             };
-            while q.is_empty() && !shared.shutdown.load(AtomicOrdering::Acquire) {
+            while q.heap.is_empty() && !q.shutdown {
                 q = match shared.cv.wait(q) {
                     Ok(g) => g,
-                    Err(_) => return,
+                    Err(_) => break 'outer,
                 };
             }
-            if shared.shutdown.load(AtomicOrdering::Acquire) {
-                break;
+            if q.shutdown {
+                break 'outer;
             }
-            q.pop()
+            q.heap.pop()
         };
 
         let Some(QueuedJob { job, .. }) = job else {
             continue;
         };
 
-        // 过期 epoch 任务直接 O(1) 跳过，避免切目录后浪费 CPU
         let cur_load = shared.load_epoch.load(AtomicOrdering::Acquire);
         let cur_sidebar = shared.sidebar_epoch.load(AtomicOrdering::Acquire);
+        let cur_probe = shared.probe_epoch.load(AtomicOrdering::Acquire);
+        if job.is_stale(cur_load, cur_sidebar, cur_probe) {
+            continue;
+        }
 
         let result = match job {
             WorkerJob::DecodeImage {
@@ -258,9 +385,6 @@ fn worker_loop(shared: Arc<SharedState>) {
                 max_width,
                 for_image_mode,
             } => {
-                if epoch != cur_load {
-                    continue;
-                }
                 let image = decode_image(&path, max_width).map(Arc::new);
                 if epoch != shared.load_epoch.load(AtomicOrdering::Acquire) {
                     continue;
@@ -274,14 +398,29 @@ fn worker_loop(shared: Arc<SharedState>) {
                     image,
                 }
             }
+            WorkerJob::OpenGif {
+                epoch,
+                page_index,
+                path,
+                for_image_mode,
+            } => {
+                let gif = StreamingGif::open(&path);
+                if epoch != shared.load_epoch.load(AtomicOrdering::Acquire) {
+                    continue;
+                }
+                WorkerResult::GifOpened {
+                    epoch,
+                    page_index,
+                    path,
+                    for_image_mode,
+                    gif,
+                }
+            }
             WorkerJob::MeasureHeader {
                 epoch,
                 page_index,
                 path,
             } => {
-                if epoch != cur_load {
-                    continue;
-                }
                 let size = probe_image_size(&path);
                 if epoch != shared.load_epoch.load(AtomicOrdering::Acquire) {
                     continue;
@@ -296,9 +435,6 @@ fn worker_loop(shared: Arc<SharedState>) {
                 sidebar_epoch,
                 folder,
             } => {
-                if sidebar_epoch != cur_sidebar {
-                    continue;
-                }
                 let dirs = match folder.as_deref() {
                     Some(f) => navigation::list_subfolders(f),
                     None => navigation::list_logical_drives(),
@@ -317,21 +453,43 @@ fn worker_loop(shared: Arc<SharedState>) {
                 start_index,
                 folders,
             } => {
-                if sidebar_epoch != cur_sidebar {
-                    continue;
-                }
                 let mut counts = Vec::with_capacity(folders.len());
                 let mut aborted = false;
-                for f in &folders {
-                    if sidebar_epoch != shared.sidebar_epoch.load(AtomicOrdering::Acquire)
-                        || shared.shutdown.load(AtomicOrdering::Acquire)
-                    {
+                let mut yielded_idx = None;
+
+                for (i, f) in folders.iter().enumerate() {
+                    if sidebar_epoch != shared.sidebar_epoch.load(AtomicOrdering::Acquire) {
                         aborted = true;
+                        break;
+                    }
+                    // 若有高优先级解码任务在排队，先提交已统计结果并把剩余目录重新放回低优先级队列
+                    if i > 0 && has_pending_high_job(&shared) {
+                        yielded_idx = Some(i);
                         break;
                     }
                     counts.push(navigation::count_images(f));
                 }
                 if aborted {
+                    continue;
+                }
+                if let Some(next_i) = yielded_idx {
+                    let rem = folders[next_i..].to_vec();
+                    let seq = shared.seq.fetch_add(1, AtomicOrdering::Relaxed);
+                    if let Ok(mut q) = shared.queue.lock() {
+                        if !q.shutdown {
+                            q.heap.push(QueuedJob {
+                                priority: Priority::Low,
+                                seq,
+                                job: WorkerJob::CountSidebarBatch {
+                                    sidebar_epoch,
+                                    start_index: start_index + next_i,
+                                    folders: rem,
+                                },
+                            });
+                        }
+                    }
+                }
+                if counts.is_empty() {
                     continue;
                 }
                 WorkerResult::SidebarCounts {
@@ -342,27 +500,28 @@ fn worker_loop(shared: Arc<SharedState>) {
             }
             WorkerJob::ListFolderImages {
                 epoch,
+                probe_epoch,
                 folder,
                 start_file,
                 update_sidebar,
                 select_in_sidebar,
-                ignore_if_empty,
             } => {
-                if epoch != cur_load {
-                    continue;
-                }
                 let images = navigation::list_images(&folder);
-                if epoch != shared.load_epoch.load(AtomicOrdering::Acquire) {
+                if let Some(pe) = probe_epoch {
+                    if pe != shared.probe_epoch.load(AtomicOrdering::Acquire) {
+                        continue;
+                    }
+                } else if epoch != shared.load_epoch.load(AtomicOrdering::Acquire) {
                     continue;
                 }
                 WorkerResult::FolderImagesListed {
                     epoch,
+                    probe_epoch,
                     folder,
                     images,
                     start_file,
                     update_sidebar,
                     select_in_sidebar,
-                    ignore_if_empty,
                 }
             }
             WorkerJob::FindSiblingFolder {
@@ -370,36 +529,31 @@ fn worker_loop(shared: Arc<SharedState>) {
                 current_folder,
                 next,
             } => {
-                if epoch != cur_load {
+                // 自动跳过没有图片的空同级目录，避免翻本卡死
+                let target = navigation::find_adjacent_non_empty_sibling(&current_folder, next);
+                if epoch != shared.load_epoch.load(AtomicOrdering::Acquire) {
                     continue;
                 }
-                let target = if next {
-                    navigation::get_next_sibling_folder(&current_folder)
-                } else {
-                    navigation::get_prev_sibling_folder(&current_folder)
-                };
                 WorkerResult::SiblingFolderFound {
                     epoch,
                     next,
                     target,
                 }
             }
-            WorkerJob::CopyFullImage { path } => {
+            WorkerJob::CopyFullImage { copy_seq, path } => {
                 let image = decode_image(&path, 0);
-                WorkerResult::FullImageForClipboard { image }
+                WorkerResult::FullImageForClipboard { copy_seq, image }
             }
         };
 
-        if let Ok(mut r) = shared.results.lock() {
-            r.push_back(result);
-        }
-        unsafe {
-            let hwnd = HWND(shared.hwnd_raw as *mut std::ffi::c_void);
-            let _ = PostMessageW(hwnd, WM_APP_WORKER_READY, WPARAM(0), LPARAM(0));
-        }
+        push_result(&shared, result);
     }
 
-    unsafe {
-        CoUninitialize();
+    // 务必在 CoUninitialize 之前释放本线程的 WIC COM 对象
+    clear_thread_wic_factory();
+    if com_ok {
+        unsafe {
+            CoUninitialize();
+        }
     }
 }
