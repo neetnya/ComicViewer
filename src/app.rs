@@ -26,15 +26,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, GetClientRect,
-    GetCursorPos, GetWindowLongPtrW, GetWindowPlacement, IsZoomed, KillTimer, PostQuitMessage,
-    SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
+    GetCursorPos, GetWindowLongPtrW, GetWindowPlacement, KillTimer, PostQuitMessage,
+    SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
     TrackPopupMenu, GWL_STYLE, GWLP_USERDATA, HTCAPTION, IDYES, MB_ICONQUESTION, MB_ICONWARNING,
     MB_YESNO, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_FRAMECHANGED,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_RESTORE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOWPLACEMENT, WM_CAPTURECHANGED, WM_CHAR,
     WM_CLOSE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_SIZE, WM_TIMER, WS_MINIMIZEBOX,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SIZE, WM_TIMER, WS_MINIMIZEBOX,
     WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 
@@ -88,7 +88,6 @@ enum DeferredAction {
     OpenContextMenu,
     DeleteCurrentImage,
     SetFullscreen(bool),
-    ToggleMaximize,
     StartTitlebarDrag,
     ApplyDpiRect(RECT),
 }
@@ -2657,11 +2656,7 @@ impl App {
                 return;
             }
             if !self.is_fullscreen {
-                if is_double_click {
-                    self.push_deferred(DeferredAction::ToggleMaximize);
-                } else {
-                    self.push_deferred(DeferredAction::StartTitlebarDrag);
-                }
+                self.push_deferred(DeferredAction::StartTitlebarDrag);
             }
             return;
         }
@@ -3269,10 +3264,6 @@ pub unsafe fn run_pending_modal_action(hwnd: HWND, ptr: *const RefCell<App>) {
             DeferredAction::SetFullscreen(enter) => {
                 apply_fullscreen_transition(hwnd, ptr, enter);
             }
-            DeferredAction::ToggleMaximize => {
-                let zoomed = IsZoomed(hwnd).as_bool();
-                let _ = ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
-            }
             DeferredAction::StartTitlebarDrag => {
                 let _ = ReleaseCapture();
                 SendMessageW(
@@ -3484,7 +3475,7 @@ pub unsafe extern "system" fn main_wnd_proc(
                 app.on_lbutton_up();
                 Some(LRESULT(0))
             }
-            WM_RBUTTONDOWN => {
+            WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
                 app.on_rbutton_down(lparam);
                 Some(LRESULT(0))
             }
