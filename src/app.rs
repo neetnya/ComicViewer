@@ -1476,14 +1476,15 @@ impl App {
         );
     }
 
-    /// 文件删除完成后清理缓存、更新侧栏计数并切到下一张（按路径重校，防模态期间切目录错删）。
+    /// 文件删除完成后清理缓存、更新侧栏计数并切到下一张；
+    /// 若删掉的是当前目录最后一张图（含目录变空），则尝试切到下一个同级目录，无下一目录时再回退到上一张。
     fn finalize_image_deleted(&mut self, deleted_path: &Path) {
         self.gif_players.remove(deleted_path);
         self.cpu_cache
             .remove_matching(|k| navigation::paths_equal_ci(&k.path, deleted_path));
         self.renderer.remove_textures_for_path(deleted_path);
 
-        if let Some(pos) = self
+        let deleted_from_current = if let Some(pos) = self
             .image_files
             .iter()
             .position(|p| navigation::paths_equal_ci(p, deleted_path))
@@ -1492,7 +1493,10 @@ impl App {
             if self.current_image_index > pos {
                 self.current_image_index = self.current_image_index.saturating_sub(1);
             }
-        }
+            true
+        } else {
+            false
+        };
 
         // 同步更新左侧目录列表中当前目录的张数显示
         if let Some(ref cur_folder) = self.current_folder {
@@ -1518,10 +1522,22 @@ impl App {
             self.status_text.clear();
             self.toast_expire = None;
             self.toast_text.clear();
+            self.active_primary_ready = None;
+            self.active_secondary_ready = None;
+            if deleted_from_current && self.current_folder.is_some() {
+                self.request_sibling_folder(true);
+            }
             self.request_redraw();
             return;
         }
         if self.current_image_index >= self.image_files.len() {
+            if deleted_from_current && self.current_folder.is_some() {
+                self.active_primary_ready = None;
+                self.active_secondary_ready = None;
+                self.request_sibling_folder(true);
+                self.request_redraw();
+                return;
+            }
             self.current_image_index = self.image_files.len() - 1;
         }
         self.show_image(self.current_image_index);
@@ -2056,6 +2072,12 @@ impl App {
                     if let Some(folder) = target {
                         self.open_folder_async(folder, None, false, true, false);
                     } else {
+                        if self.config.mode == ViewMode::Image
+                            && !self.image_files.is_empty()
+                            && self.current_image_index >= self.image_files.len()
+                        {
+                            self.show_image(self.image_files.len() - 1);
+                        }
                         self.show_status(if next {
                             "已是最后一个文件夹"
                         } else {
